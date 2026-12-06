@@ -1,0 +1,128 @@
+# Builds the CLIProxyAPI image with the plugin inside, proves it loads, then pushes it to GHCR and Harbor.
+# Never add pull_request or pull_request_target: the repository is public and the runner is self-hosted
+# inside the cluster, so only code already on main may run here.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream CLIProxyAPI tag (default: latest release)'
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/jerbao/cliproxy-bundle
+  HARBOR_IMAGE: harbor.jerb.net/apps/cliproxy-bundle
+  # an OCI index with provenance makes the kubelet refuse the amd64/v2 node
+  BUILDX_NO_DEFAULT_ATTESTATIONS: '1'
+  BUILDER: tcp://buildkitd.buildkit:1234
+  # the shared BuildKit runs one build step at a time; see ci-runners/README.md in manifestos-kubernetes
+  CARGO_BUILD_JOBS: '6'
+
+jobs:
+  release:
+    runs-on: [self-hosted, linux, x64, cliproxy-bundle-ci]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@v3
+        with:
+          registry: harbor.jerb.net
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Resolve tags
+        id: tags
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest | jq -r .tag_name)
+          tag="${INPUT_TAG:-$latest}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          plugin=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$plugin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$tag-p$plugin" >> "$GITHUB_OUTPUT"
+          echo "is_latest=$([[ "$tag" == "$latest" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if already published
+        id: exists
+        env:
+          REF: ${{ env.GHCR_IMAGE }}:${{ steps.tags.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if out=$(docker buildx imagetools inspect "$REF" 2>&1); then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$REF already exists, nothing to do" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+
+      - name: Connect to the cluster BuildKit
+        if: steps.exists.outputs.published == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx rm ci >/dev/null 2>&1 || true
+          docker buildx create --name ci --driver remote "$BUILDER" --use
+          docker buildx inspect ci
+
+      # The runner has no Docker daemon, so `make build`, abi_check.py and the smoke run as Dockerfile
+      # stages inside BuildKit. A failing stage stops here; nothing has been pushed yet.
+      - name: Build, ABI check and smoke
+        if: steps.exists.outputs.published == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx build --builder ci --platform linux/amd64 --progress plain \
+            --build-arg "CPA_TAG=${{ steps.tags.outputs.tag }}" \
+            --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            --target smoke --output type=cacheonly .
+
+      # Same Dockerfile and build args: the layers come from the cache, so this is the image that passed.
+      - name: Push
+        if: steps.exists.outputs.published == 'false'
+        id: push
+        run: |
+          set -euo pipefail
+          tags=(-t "$GHCR_IMAGE:${{ steps.tags.outputs.image_tag }}" -t "$HARBOR_IMAGE:${{ steps.tags.outputs.image_tag }}")
+          if [[ "${{ steps.tags.outputs.is_latest }}" == true ]]; then
+            tags+=(-t "$GHCR_IMAGE:latest" -t "$HARBOR_IMAGE:latest")
+          fi
+          docker buildx build --builder ci --platform linux/amd64 --push \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            --build-arg "CPA_TAG=${{ steps.tags.outputs.tag }}" \
+            --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            "${tags[@]}" .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "### ${{ steps.tags.outputs.image_tag }}"
+            echo "- digest: \`$digest\`"
+            echo "- \`$GHCR_IMAGE@$digest\`"
+            echo "- \`$HARBOR_IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

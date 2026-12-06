@@ -14,12 +14,12 @@ Out of scope until the owner decides otherwise:
 
 These belong to a later phase. Do not design or implement them here without an explicit decision.
 
-## Host contract (verified against CLIProxyAPI v8.0.79 source)
+## Host contract (verified against CLIProxyAPI v8.1.17 source)
 
 - **Loading.** The host scans `<plugins.dir>/<goos>/<goarch>/`, then `<plugins.dir>/`. The file name is `<id>-v<version>.so`, and the version must not start with `v` (`internal/pluginhost/platform.go`). It is enabled by `plugins.enabled: true`, which defaults to `false`, plus `plugins.configs.<id>.enabled: true`.
 - **ABI.** `cliproxy_plugin_init(host, plugin)` fills `abi_version = 1` and the `call`, `free_buffer` and `shutdown` function pointers. Requests and responses are JSON bytes, and the host frees each response through `free_buffer`.
 - **Methods.**
-  - `plugin.register` and `plugin.reconfigure` return metadata with `capabilities.usage_plugin: true`.
+  - `plugin.register` and `plugin.reconfigure` return metadata with `capabilities.usage_plugin: true`. The response carries `schema_version`; the host refuses a plugin whose value is above its own (`pluginabi.SchemaVersion`, 10 in v8.0.79, 12 in v8.1.17). This plugin reports 1, which every host version accepts.
   - `usage.handle` receives one `pluginapi.UsageRecord` as JSON and returns `{"ok":true,"result":{}}`.
   - Any error envelope is `{"ok":false,"error":{"code":"...","message":"..."}}`.
 - **The record.** It is `sdk/pluginapi` `type UsageRecord`. The fields have no `json` tags, so the JSON keys are the Go field names (`"TraceID"`, `"Latency"`). `time.Duration` is an integer number of nanoseconds, and `time.Time` is RFC 3339.
@@ -31,6 +31,7 @@ These belong to a later phase. Do not design or implement them here without an e
   - Failure: `Failed`, `Failure{StatusCode, Body}`.
   - Tokens: `Detail{InputTokens, OutputTokens, ReasoningTokens, CachedTokens, CacheReadTokens, CacheCreationTokens, TotalTokens}`, plus optional fields that may be `null`: `CacheCreation5mTokens`, `CacheCreation1hTokens`, and per-modality counts.
   - `ResponseHeaders`.
+  - New since v8.0.79: `Detail.Measurements`, an optional `*[]UsageMeasurement{Name, Value *float64, Unit}` with the JSON key `measurements`. It is not read yet; no other `UsageRecord` field changed between the two tags.
 - **Retries.** An error returned from `usage.handle` makes the host retry delivery (`internal/pluginhost/usage.go`), so the same record can arrive more than once. Any storage must be idempotent on `RequestID`.
 - **Panics.** The host fuses a plugin that panics (`fusePlugin`). This crate also wraps `plugin_call` in `catch_unwind`, because an unwind across `extern "C"` aborts the proxy.
 
@@ -45,7 +46,7 @@ These belong to a later phase. Do not design or implement them here without an e
 - **No new dependency** where the standard library is enough. JSON parsing will need one crate (`serde_json`); choose deliberately.
 - **Keep the FFI layer thin.** Decoding and storage logic go in plain Rust functions with `cargo test` unit tests, not inside `extern "C"` code.
 - **Commits:** Conventional Commits.
-- **Target version:** keep the target CLIProxyAPI version in `README.md` and `scripts/smoke.sh` in sync. The latest upstream release is newer than v8.0.79; re-verify the contract above before bumping.
+- **Target version:** keep the target CLIProxyAPI version in `README.md` and `scripts/smoke.sh` in sync. Before bumping, re-read `internal/pluginhost`, `sdk/pluginabi` and `sdk/pluginapi` `UsageRecord` at the new tag and update the contract above. `scripts/smoke.sh` and the Dockerfile read the tag from `CPA_TAG`/`CPA_IMAGE`, so the release workflow tests any tag without a file change.
 
 ## Verification before any change is called done
 
@@ -57,12 +58,21 @@ python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so
 scripts/smoke.sh
 ```
 
-`scripts/smoke.sh` needs Docker, and it pulls `eceasy/cli-proxy-api:v8.0.79` unless `CPA_IMAGE` is set.
+`scripts/smoke.sh` needs a Docker daemon, and it pulls `eceasy/cli-proxy-api:v8.1.17` unless `CPA_IMAGE` is set. It also fails when the proxy reports a version other than the image tag (`CPA_VERSION` overrides it).
+
+## Release workflow
+
+`.github/workflows/release.yml` builds `eceasy/cli-proxy-api:<tag>` plus the `.so` and pushes `<tag>-p<plugin version>` (and `latest` for the newest upstream release) to `ghcr.io/jerbao/cliproxy-bundle` and `harbor.jerb.net/apps/cliproxy-bundle` (robot `robot$github-ci`, secrets `HARBOR_USERNAME` and `HARBOR_PASSWORD`).
+
+- It runs on the self-hosted runner `cliproxy-bundle-ci` for `push` to `main`, a daily `schedule` and `workflow_dispatch`. Never add `pull_request` or `pull_request_target`: the repository is public and the runner sits inside the cluster.
+- **The runner has no Docker daemon, so the smoke runs inside BuildKit.** The `Dockerfile` has a `smoke` stage that starts the proxy with the plugin enabled and runs `scripts/check_log.sh` on its log (reported version equals the base tag, plugin registered). The default target mounts a file from that stage, so a failing smoke means no image is produced and nothing is pushed. `make build` and `abi_check.py` are earlier stages of the same Dockerfile. No privilege is needed; the cost is that the proxy runs as root in a BuildKit sandbox without published ports, which is enough for the log check but not for an HTTP call.
+- `scripts/smoke.sh` (Docker) and the `smoke` stage share `scripts/smoke-config.yaml` and `scripts/check_log.sh`. Change them together.
+- Run it by hand: `gh workflow run release.yml -f tag=v8.1.17`.
 
 ## Open questions
 
-1. **Whether the image is faithful.** It is unknown whether `eceasy/cli-proxy-api:v8.0.79` is a faithful build of `router-for-me/CLIProxyAPI` at that tag. The plugin loads in it, but the contract above was read from the upstream source.
+1. **Whether the image is faithful.** Partly checked: `eceasy/cli-proxy-api:v8.1.17` reports `Commit: b2e9927`, the commit of the upstream tag `v8.1.17`. The image contents were not compared with a build of that source.
 2. **`SessionID`.** Where the proxy takes it from, and whether a client can set it.
-3. **Production deployment.** How the `.so` reaches the production pod: an init container, a volume, or a custom image.
+3. **Production deployment.** Decided: a combined image (`ghcr.io/jerbao/cliproxy-bundle`), see `docs/superpowers/specs/2026-12-06-auto-update-design.md`.
 4. **Overlap with an existing sidecar.** The production deployment runs a private `quota` sidecar next to the proxy. Its overlap with this plugin has not been checked.
 5. **Full end-to-end check.** `usage.handle` has been exercised only through `scripts/abi_check.py`. A run that sends a real model call through the proxy and observes the record is still missing.

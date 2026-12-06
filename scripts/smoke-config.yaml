@@ -1,0 +1,10 @@
+port: 8317
+debug: true
+api-keys:
+  - smoke-local-key
+plugins:
+  enabled: true
+  dir: /CLIProxyAPI/plugins
+  configs:
+    cliproxy-usage-telemetry:
+      enabled: true

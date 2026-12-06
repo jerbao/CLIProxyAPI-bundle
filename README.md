@@ -8,7 +8,7 @@ CLIProxyAPI hands every model call to its usage plugins as a `UsageRecord`: late
 
 ## Compatibility
 
-Built and tested against CLIProxyAPI **v8.0.79** (`eceasy/cli-proxy-api:v8.0.79`, Debian 12, glibc 2.36). The library needs glibc 2.34 or newer.
+Built and tested against CLIProxyAPI **v8.1.17** (`eceasy/cli-proxy-api:v8.1.17`, Debian 12, glibc 2.36). The release workflow rebuilds and re-tests the pair for each new upstream tag and publishes `ghcr.io/jerbao/cliproxy-bundle:<tag>-p<plugin version>` (the proxy with the plugin already in `/CLIProxyAPI/plugins/linux/amd64/`). The library needs glibc 2.34 or newer.
 
 ## Build
 
@@ -40,7 +40,7 @@ The proxy logs `pluginhost: plugin registered plugin_id=cliproxy-usage-telemetry
 ```bash
 cargo clippy --release -- -D warnings
 python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so   # drives the C ABI directly
-scripts/smoke.sh                                                       # loads it into the real proxy image (Docker)
+scripts/smoke.sh                                                       # loads it into the real proxy image (Docker), checks the reported version
 ```
 
 ## License

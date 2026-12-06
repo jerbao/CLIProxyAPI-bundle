@@ -24,7 +24,7 @@ python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so
 scripts/smoke.sh
 ```
 
-`scripts/smoke.sh` needs Docker and pulls `eceasy/cli-proxy-api:v8.0.79` unless `CPA_IMAGE` is set.
+`scripts/smoke.sh` needs Docker and pulls `eceasy/cli-proxy-api:v8.1.17` unless `CPA_IMAGE` is set. CI has no Docker daemon and runs the same check as the `smoke` stage of the `Dockerfile` (see CONTRIBUTING.md, Release workflow).
 
 ## Out of scope
 
