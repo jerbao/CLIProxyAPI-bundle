@@ -4,3 +4,7 @@
 *.db
 *.db-*
 .env
+/deploy/.env
+/deploy/config.yaml
+/deploy/auths/
+/deploy/logs/

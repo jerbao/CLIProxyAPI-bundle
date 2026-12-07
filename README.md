@@ -37,6 +37,16 @@ The proxy logs `pluginhost: plugin registered plugin_id=cliproxy-usage-telemetry
 
 It also adds list prices to `GET /v1/models`, read from [models.dev](https://models.dev/api.json) at start and every 24 h (needs HTTPS egress). Optional keys under `plugins.configs.cliproxy-usage-telemetry`: `pricing_source_url`, `pricing_refresh_hours`, and `pricing` (per-model overrides, USD per token, for models the source does not cover).
 
+## Docker install and update
+
+```bash
+git clone https://github.com/jerbao/CLIProxyAPI-bundle && cd CLIProxyAPI-bundle/deploy && ./update.sh v8.1.18-p0.2.0
+```
+
+The same command installs and updates; pass the new tag to update. The first run creates `config.yaml` from `config.example.yaml` (plugin enabled): set `api-keys` in it.
+
+`update.sh` pulls the tag, runs a smoke on it in a throwaway container, records the running digest, pins the new digest in `deploy/.env`, runs `docker compose up -d`, and waits for `/healthz` and the `plugin registered` log line. If the smoke fails the running container is not touched; if the new container does not come up, the recorded digest is brought back and the script exits 1.
+
 ## Checks
 
 ```bash
