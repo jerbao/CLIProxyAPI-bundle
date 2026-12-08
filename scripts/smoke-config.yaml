@@ -2,9 +2,50 @@ port: 8317
 debug: true
 api-keys:
   - smoke-local-key
+# Never called: it only puts claude-opus-5-5 in the model list so the pricing interceptor has a target.
+openai-compatibility:
+  - name: smoke-upstream
+    base-url: http://127.0.0.1:9/v1
+    keys:
+      - api-key: smoke-upstream-key
+    models:
+      - name: claude-opus-5-5
+        alias: claude-opus-5-5
 plugins:
   enabled: true
   dir: /CLIProxyAPI/plugins
   configs:
     cliproxy-usage-telemetry:
       enabled: true
+      # USD per token. Anthropic list prices; input_cache_write_1h = 2x prompt.
+      pricing:
+        claude-opus-5-5:
+          prompt: "0.000004"
+          completion: "0.00002"
+          input_cache_read: "0.0000002"
+          input_cache_write: "0.000005"
+          input_cache_write_1h: "0.000008"
+        claude-sonnet-5-5:
+          prompt: "0.000002"
+          completion: "0.00001"
+          input_cache_read: "0.0000001"
+          input_cache_write: "0.0000025"
+          input_cache_write_1h: "0.000004"
+        claude-haiku-5-5:
+          prompt: "0.0000001"
+          completion: "0.0000005"
+          input_cache_read: "0.00000001"
+          input_cache_write: "0.000000125"
+          input_cache_write_1h: "0.0000002"
+        claude-fable-5-2:
+          prompt: "0.000008"
+          completion: "0.00004"
+          input_cache_read: "0.0000002"
+          input_cache_write: "0.00001"
+          input_cache_write_1h: "0.000016"
+        claude-mythos-5-2:
+          prompt: "0.000008"
+          completion: "0.00004"
+          input_cache_read: "0.0000002"
+          input_cache_write: "0.00001"
+          input_cache_write_1h: "0.000016"

@@ -35,3 +35,4 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 docker logs "$name" 2>&1 | "$root/scripts/check_log.sh" "$expected"
+docker exec -i "$name" bash -s < "$root/scripts/check_models.sh"

@@ -10,7 +10,7 @@ Out of scope until the owner decides otherwise:
 
 - the telemetry store (database choice, schema, retention);
 - joining proxy records with Hermes turns;
-- cost calculation.
+- cost calculation (publishing list prices on `/v1/models` for clients is in scope; computing spend is not).
 
 These belong to a later phase. Do not design or implement them here without an explicit decision.
 
@@ -19,8 +19,13 @@ These belong to a later phase. Do not design or implement them here without an e
 - **Loading.** The host scans `<plugins.dir>/<goos>/<goarch>/`, then `<plugins.dir>/`. The file name is `<id>-v<version>.so`, and the version must not start with `v` (`internal/pluginhost/platform.go`). It is enabled by `plugins.enabled: true`, which defaults to `false`, plus `plugins.configs.<id>.enabled: true`.
 - **ABI.** `cliproxy_plugin_init(host, plugin)` fills `abi_version = 1` and the `call`, `free_buffer` and `shutdown` function pointers. Requests and responses are JSON bytes, and the host frees each response through `free_buffer`.
 - **Methods.**
-  - `plugin.register` and `plugin.reconfigure` return metadata with `capabilities.usage_plugin: true`. The response carries `schema_version`; the host refuses a plugin whose value is above its own (`pluginabi.SchemaVersion`, 10 in v8.0.79, 12 in v8.1.17). This plugin reports 1, which every host version accepts.
+  - `plugin.register` and `plugin.reconfigure` return metadata with `capabilities.usage_plugin: true` and `capabilities.response_interceptor: true`. The response carries `schema_version`; the host refuses a plugin whose value is above its own (`pluginabi.SchemaVersion`, 10 in v8.0.79, 12 in v8.1.17 and v8.1.18). This plugin reports 1, which every host version accepts.
+    - The request is `rpcLifecycleRequest` (`internal/pluginhost/rpc_schema.go`): `{"config_yaml": <base64>, "schema_version": N, "multi_auth_providers": bool}`. `config_yaml` is a Go `[]byte`, so it arrives base64-encoded; it holds the whole `plugins.configs.<id>` subtree as YAML, with `enabled` and `priority` added by the host. The plugin reads `pricing` from it; an invalid `pricing` makes registration fail with `invalid_config`.
   - `usage.handle` receives one `pluginapi.UsageRecord` as JSON and returns `{"ok":true,"result":{}}`.
+  - `response.intercept_after` (`pluginabi.MethodResponseInterceptAfter`, same name in v8.0.79 and v8.1.18) is sent only when `capabilities.response_interceptor` is true. The request is `rpcResponseInterceptRequest`, which embeds `pluginapi.ResponseInterceptRequest` without `json` tags, plus `host_callback_id`. Keys: `Kind`, `RequestID`, `SourceFormat`, `Model`, `RequestedModel`, `Stream`, `RequestHeaders`, `ResponseHeaders`, `OriginalRequest`, `RequestBody`, `Body`, `StatusCode`, `Metadata`, `host_callback_id`. `Kind` is `"model_list"`, `"execution"` or `"count_tokens"` (empty on older hosts). `Body` is base64 (Go `[]byte`).
+    - The result is `pluginapi.ResponseInterceptResponse`: `{"Headers": {...}, "Body": <base64>, "ClearHeaders": [...]}`. The host replaces the body only when `Body` is non-empty, so `{}` keeps it. An error envelope or a panic also keeps the body (`callResponseInterceptor`), but a panic fuses the plugin.
+    - `model_list` covers `GET /v1/models` (and model detail) in both formats: the handler builds the OpenAI list (`{"object":"list","data":[...]}`) or the Claude list (`{"data":[...],"has_more":...}`) and passes the same `Kind` either way (`sdk/api/handlers/handlers_interceptors.go`).
+    - This plugin adds the configured `pricing` object to every `data[]` item whose `id` is a key of the `pricing` table and that has no `pricing` yet, and returns `{}` for every other case (other `Kind`, no match, empty table, undecodable body). Hermes reads `pricing` from `{base_url}/models` for custom endpoints (OpenRouter shape: USD per token as strings, keys `prompt`, `completion`, `input_cache_read`, `input_cache_write`, `input_cache_write_1h`).
   - Any error envelope is `{"ok":false,"error":{"code":"...","message":"..."}}`.
 - **The record.** It is `sdk/pluginapi` `type UsageRecord`. The fields have no `json` tags, so the JSON keys are the Go field names (`"TraceID"`, `"Latency"`). `time.Duration` is an integer number of nanoseconds, and `time.Time` is RFC 3339.
   - Identity: `RequestID`, `TraceID`, `SelectionID`, `SessionID`, `ParentSessionID`, `Source`.
@@ -43,7 +48,7 @@ These belong to a later phase. Do not design or implement them here without an e
   - `ResponseHeaders`: store only an explicit allowlist.
   - `Failure.Body`: may contain prompt text, so truncate it.
 - **Never block the model call.** `usage.handle` must return quickly. If storage is unavailable, return an error so the host retries. Never drop a record silently.
-- **No new dependency** where the standard library is enough. JSON parsing will need one crate (`serde_json`); choose deliberately.
+- **No new dependency** where the standard library is enough. JSON, base64 and YAML use `serde_json`, `base64` and `serde_norway`: the host sends `[]byte` fields as base64 and the plugin config as YAML.
 - **Keep the FFI layer thin.** Decoding and storage logic go in plain Rust functions with `cargo test` unit tests, not inside `extern "C"` code.
 - **Commits:** Conventional Commits.
 - **Target version:** keep the target CLIProxyAPI version in `README.md` and `scripts/smoke.sh` in sync. Before bumping, re-read `internal/pluginhost`, `sdk/pluginabi` and `sdk/pluginapi` `UsageRecord` at the new tag and update the contract above. `scripts/smoke.sh` and the Dockerfile read the tag from `CPA_TAG`/`CPA_IMAGE`, so the release workflow tests any tag without a file change.
@@ -65,8 +70,8 @@ scripts/smoke.sh
 `.github/workflows/release.yml` builds `eceasy/cli-proxy-api:<tag>` plus the `.so` and pushes `<tag>-p<plugin version>` (and `latest` for the newest upstream release) to `ghcr.io/jerbao/cliproxy-bundle` and `harbor.jerb.net/apps/cliproxy-bundle` (robot `robot$github-ci`, secrets `HARBOR_USERNAME` and `HARBOR_PASSWORD`).
 
 - It runs on the self-hosted runner `cliproxy-bundle-ci` for `push` to `main`, a daily `schedule` and `workflow_dispatch`. Never add `pull_request` or `pull_request_target`: the repository is public and the runner sits inside the cluster.
-- **The runner has no Docker daemon, so the smoke runs inside BuildKit.** The `Dockerfile` has a `smoke` stage that starts the proxy with the plugin enabled and runs `scripts/check_log.sh` on its log (reported version equals the base tag, plugin registered). The default target mounts a file from that stage, so a failing smoke means no image is produced and nothing is pushed. `make build` and `abi_check.py` are earlier stages of the same Dockerfile. No privilege is needed; the cost is that the proxy runs as root in a BuildKit sandbox without published ports, which is enough for the log check but not for an HTTP call.
-- `scripts/smoke.sh` (Docker) and the `smoke` stage share `scripts/smoke-config.yaml` and `scripts/check_log.sh`. Change them together.
+- **The runner has no Docker daemon, so the smoke runs inside BuildKit.** The `Dockerfile` has a `smoke` stage that starts the proxy with the plugin enabled and runs `scripts/check_log.sh` on its log (reported version equals the base tag, plugin registered), then `scripts/check_models.sh` over loopback. The default target mounts a file from that stage, so a failing smoke means no image is produced and nothing is pushed. `make build` and `abi_check.py` are earlier stages of the same Dockerfile. No privilege is needed; the cost is that the proxy runs as root in a BuildKit sandbox without published ports; loopback HTTP inside the stage works.
+- `scripts/smoke.sh` (Docker) and the `smoke` stage share `scripts/smoke-config.yaml`, `scripts/check_log.sh` and `scripts/check_models.sh`. Change them together. `check_models.sh` uses bash `/dev/tcp` (the image has no curl) to GET `/v1/models` in the OpenAI and the Claude format and requires the configured `pricing` on `claude-opus-5-5`, which the config lists through a never-called `openai-compatibility` upstream.
 - Run it by hand: `gh workflow run release.yml -f tag=v8.1.17`.
 
 ## Open questions

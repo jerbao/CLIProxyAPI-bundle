@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loads the built plugin through the C ABI the way CLIProxyAPI does and checks every method."""
 
+import base64
 import ctypes
 import json
 import sys
@@ -39,11 +40,24 @@ def main(path):
     for method in (b"plugin.register", b"plugin.reconfigure"):
         code, body = call(api, method)
         assert code == 0 and body["ok"] and body["result"]["capabilities"]["usage_plugin"] is True, body
+        assert body["result"]["capabilities"]["response_interceptor"] is True, body
         assert body["result"]["metadata"]["Name"] == "cliproxy-usage-telemetry", body
 
     record = json.dumps({"RequestID": "r1", "TraceID": "abcd1234", "Latency": 1500000000}).encode()
     assert call(api, b"usage.handle", record) == (0, {"ok": True, "result": {}})
     assert call(api, b"usage.handle") == (0, {"ok": True, "result": {}})
+
+    b64 = lambda raw: base64.b64encode(raw).decode()
+    price = {"prompt": "0.000004"}
+    config = json.dumps({"config_yaml": b64(b'pricing:\n  m1:\n    prompt: "0.000004"\n'), "schema_version": 12}).encode()
+    assert call(api, b"plugin.reconfigure", config)[0] == 0
+    models = json.dumps({"object": "list", "data": [{"id": "m1"}, {"id": "m2"}]}).encode()
+    code, body = call(api, b"response.intercept_after", json.dumps({"Kind": "model_list", "Body": b64(models)}).encode())
+    assert code == 0 and json.loads(base64.b64decode(body["result"]["Body"]))["data"] == [{"id": "m1", "pricing": price}, {"id": "m2"}], body
+    assert call(api, b"response.intercept_after", json.dumps({"Kind": "execution", "Body": b64(models)}).encode()) == (0, {"ok": True, "result": {}})
+    assert call(api, b"response.intercept_after") == (0, {"ok": True, "result": {}})
+    code, body = call(api, b"plugin.reconfigure", json.dumps({"config_yaml": b64(b"pricing: 3\n")}).encode())
+    assert code == 1 and body["error"]["code"] == "invalid_config", body
 
     code, body = call(api, b"nope")
     assert code == 1 and body["error"]["code"] == "unknown_method", body

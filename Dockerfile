@@ -16,10 +16,10 @@ COPY --from=plugin /src/bin/cliproxy-usage-telemetry-v*.so /CLIProxyAPI/plugins/
 FROM bundle AS smoke
 ARG CPA_TAG
 COPY scripts/smoke-config.yaml /CLIProxyAPI/config.yaml
-COPY scripts/check_log.sh /usr/local/bin/check_log.sh
+COPY scripts/check_log.sh scripts/check_models.sh /usr/local/bin/
 RUN ./CLIProxyAPI -config /CLIProxyAPI/config.yaml > /tmp/proxy.log 2>&1 & \
     for _ in $(seq 1 30); do grep -q 'plugin registered' /tmp/proxy.log && break; sleep 1; done; \
-    check_log.sh "${CPA_TAG}" < /tmp/proxy.log
+    check_log.sh "${CPA_TAG}" < /tmp/proxy.log && check_models.sh
 
 # Default target. The mount makes the smoke stage a dependency without adding anything to the image,
 # so a failing smoke means no image exists to push.

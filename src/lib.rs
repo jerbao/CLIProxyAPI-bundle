@@ -1,13 +1,16 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::catch_unwind;
 use std::ptr;
+use std::sync::RwLock;
+
+mod pricing;
 
 const ABI_VERSION: u32 = 1;
 
 const REGISTRATION: &str = concat!(
     r#"{"ok":true,"result":{"schema_version":1,"metadata":{"Name":"cliproxy-usage-telemetry","Version":""#,
     env!("CARGO_PKG_VERSION"),
-    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[]},"capabilities":{"usage_plugin":true}}}"#
+    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[{"Name":"pricing","Type":"object","Default":null,"EnumValues":null,"Description":"Map of model id to OpenRouter-style USD-per-token price strings (prompt, completion, input_cache_read, input_cache_write, input_cache_write_1h), added as `pricing` to matching /v1/models entries."}]},"capabilities":{"usage_plugin":true,"response_interceptor":true}}}"#
 );
 const ACK: &str = r#"{"ok":true,"result":{}}"#;
 
@@ -30,12 +33,28 @@ pub struct CliproxyPluginApi {
 }
 
 fn error(code: &str, message: &str) -> String {
-    format!(r#"{{"ok":false,"error":{{"code":"{code}","message":"{message}"}}}}"#)
+    serde_json::json!({"ok": false, "error": {"code": code, "message": message}}).to_string()
 }
 
-fn handle(method: &str, _payload: &[u8]) -> (String, i32) {
+static PRICING: RwLock<Option<pricing::Table>> = RwLock::new(None);
+
+fn handle(method: &str, payload: &[u8]) -> (String, i32) {
     match method {
-        "plugin.register" | "plugin.reconfigure" => (REGISTRATION.to_owned(), 0),
+        "plugin.register" | "plugin.reconfigure" => match pricing::table_from_lifecycle(payload) {
+            Ok(table) => {
+                *PRICING.write().unwrap_or_else(|e| e.into_inner()) = Some(table);
+                (REGISTRATION.to_owned(), 0)
+            }
+            Err(e) => (error("invalid_config", &e), 1),
+        },
+        "response.intercept_after" => {
+            let table = PRICING.read().unwrap_or_else(|e| e.into_inner());
+            let result = match table.as_ref() {
+                Some(table) => pricing::intercept(payload, table),
+                None => serde_json::json!({}),
+            };
+            (format!(r#"{{"ok":true,"result":{result}}}"#), 0)
+        }
         // shortcut: acknowledges and discards the record; storage is out of scope until the telemetry store is designed
         "usage.handle" => (ACK.to_owned(), 0),
         _ => (error("unknown_method", "unknown method"), 1),
