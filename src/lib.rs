@@ -5,6 +5,8 @@ use std::sync::{Arc, Once, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod price_refresh_tests;
 mod pricing;
 
 const ABI_VERSION: u32 = 1;
