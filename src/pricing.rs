@@ -151,7 +151,6 @@ fn priced_body(payload: &[u8], overrides: &Table, source: &Table) -> Option<Vec<
         model.insert("pricing".to_owned(), price.clone());
         changed = true;
     }
-    // shortcut: keys come out sorted (serde_json without preserve_order), upgrade if a client depends on key order or bytes
     changed.then(|| serde_json::to_vec(&catalog).ok()).flatten()
 }
 
