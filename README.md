@@ -41,7 +41,7 @@ It also adds list prices to `GET /v1/models`, read from [models.dev](https://mod
 
 ```bash
 cargo clippy --release -- -D warnings
-python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so   # drives the C ABI directly
+python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.2.0.so   # drives the C ABI directly
 scripts/smoke.sh                                                       # loads it into the real proxy image (Docker), checks the reported version
 ```
 

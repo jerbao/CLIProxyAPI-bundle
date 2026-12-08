@@ -51,13 +51,10 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
-        // ring instead of aws-lc-rs: aws-lc needs cmake and, built on a newer host, glibc 2.38 symbols the proxy image lacks.
-        // Post-quantum key exchange (the deprecation reason) does not matter for reading public prices.
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
-                    #[allow(deprecated)]
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .build(),
         )

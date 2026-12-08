@@ -20,7 +20,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first. It holds the verified host contra
 cargo fmt --check
 cargo clippy --release -- -D warnings
 make build
-python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so
+python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.2.0.so
 scripts/smoke.sh
 ```
 

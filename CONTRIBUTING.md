@@ -51,7 +51,7 @@ These belong to a later phase. Do not design or implement them here without an e
 - **Never block the model call.** `usage.handle` must return quickly. If storage is unavailable, return an error so the host retries. Never drop a record silently.
 - **No new dependency** where the standard library is enough. JSON, base64 and YAML use `serde_json`, `base64` and `serde_norway`: the host sends `[]byte` fields as base64 and the plugin config as YAML.
   - `serde_json` `preserve_order` (pulls `indexmap` and `foldhash`): the rewritten `/v1/models` body keeps the proxy's key order, with `pricing` appended, so clients that compare bytes or key order see the same body.
-  - `ureq` + `rustls` (ring provider): the std has no HTTPS client, and prices are downloaded from `https://models.dev/api.json`. Blocking, no tokio. `ring` instead of the default `aws-lc-rs` because aws-lc needs cmake and, built on a newer host, links glibc 2.38 symbols that the proxy image (glibc 2.36) lacks.
+  - `ureq` + `rustls` (aws-lc-rs provider): the std has no HTTPS client, and prices are downloaded from `https://models.dev/api.json`. Blocking, no tokio. Build the plugin in the Dockerfile's bookworm stage: aws-lc compiled on a newer host links glibc symbols the proxy image (glibc 2.36) lacks.
 - **Keep the FFI layer thin.** Decoding and storage logic go in plain Rust functions with `cargo test` unit tests, not inside `extern "C"` code.
 - **Commits:** Conventional Commits.
 - **Target version:** keep the target CLIProxyAPI version in `README.md` and `scripts/smoke.sh` in sync. Before bumping, re-read `internal/pluginhost`, `sdk/pluginabi` and `sdk/pluginapi` `UsageRecord` at the new tag and update the contract above. `scripts/smoke.sh` and the Dockerfile read the tag from `CPA_TAG`/`CPA_IMAGE`, so the release workflow tests any tag without a file change.
@@ -62,7 +62,7 @@ These belong to a later phase. Do not design or implement them here without an e
 cargo fmt --check
 cargo clippy --release -- -D warnings
 make build
-python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.1.0.so
+python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.2.0.so
 scripts/smoke.sh
 ```
 

@@ -400,7 +400,17 @@ mod tests {
             (
                 r#"{"has_more":false,"data":[{"type":"model","id":"claude-opus-5-5","max_tokens":9,"display_name":"Opus","owned_by":"anthropic","created_at":"x","object":"model","max_input_tokens":8}],"last_id":"b","first_id":"a"}"#,
                 vec!["has_more", "data", "last_id", "first_id"],
-                vec!["type", "id", "max_tokens", "display_name", "owned_by", "created_at", "object", "max_input_tokens", "pricing"],
+                vec![
+                    "type",
+                    "id",
+                    "max_tokens",
+                    "display_name",
+                    "owned_by",
+                    "created_at",
+                    "object",
+                    "max_input_tokens",
+                    "pricing",
+                ],
             ),
         ];
         for (body, top, item) in cases {

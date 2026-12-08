@@ -1,6 +1,6 @@
 [package]
 name = "cliproxy-usage-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Native usage plugin for CLIProxyAPI"
@@ -18,4 +18,4 @@ base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_norway = "0.9"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
