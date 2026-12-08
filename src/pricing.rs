@@ -387,6 +387,33 @@ mod tests {
     }
 
     #[test]
+    fn priced_item_keeps_key_order_with_pricing_last() {
+        let t = full_table();
+        let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+        // raw text on purpose: json! would sort the keys when preserve_order is off
+        let cases = [
+            (
+                r#"{"object":"list","data":[{"id":"claude-opus-5-5","owned_by":"anthropic","object":"model","created":1}]}"#,
+                vec!["object", "data"],
+                vec!["id", "owned_by", "object", "created", "pricing"],
+            ),
+            (
+                r#"{"has_more":false,"data":[{"type":"model","id":"claude-opus-5-5","max_tokens":9,"display_name":"Opus","owned_by":"anthropic","created_at":"x","object":"model","max_input_tokens":8}],"last_id":"b","first_id":"a"}"#,
+                vec!["has_more", "data", "last_id", "first_id"],
+                vec!["type", "id", "max_tokens", "display_name", "owned_by", "created_at", "object", "max_input_tokens", "pricing"],
+            ),
+        ];
+        for (body, top, item) in cases {
+            let req = json!({ "Kind": "model_list", "Body": STANDARD.encode(body) });
+            let out = decoded(&intercept(req.to_string().as_bytes(), &t, &Table::new()));
+            assert_eq!(keys(&out), top);
+            assert_eq!(keys(&out["data"][0]), item);
+            let price: Vec<_> = keys(&out["data"][0]["pricing"]);
+            assert_eq!(price, KEYS, "pricing keys keep the table's order");
+        }
+    }
+
+    #[test]
     fn existing_upstream_pricing_is_not_overwritten() {
         let upstream = json!({ "prompt": "9", "weird": true });
         let body = json!({ "data": [{ "id": "claude-opus-5-5", "pricing": upstream }, { "id": "claude-opus-5-5" }] });
