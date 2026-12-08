@@ -18,7 +18,7 @@ mkdir -p "$work"
 cp "$root/scripts/smoke-config.yaml" "$work/config.yaml"
 
 # :z relabels the bind mounts so SELinux hosts let the container read them
-mounts=(-v "$work/config.yaml:/CLIProxyAPI/config.yaml:ro,z")
+mounts=(-v "$work/config.yaml:/CLIProxyAPI/config.yaml:ro,z" -v "$root/tests/fixtures/models-dev-sample.json:/CLIProxyAPI/models-dev.json:ro,z")
 if [[ "${CPA_BUNDLED:-}" != 1 ]]; then
   so="$(ls "$root"/bin/cliproxy-usage-telemetry-v*.so)"
   mkdir -p "$work/plugins/linux/amd64"
@@ -31,7 +31,7 @@ docker run -d --name "$name" "${mounts[@]}" \
   "$image" ./CLIProxyAPI -config /CLIProxyAPI/config.yaml >/dev/null
 
 for _ in $(seq 1 30); do
-  docker logs "$name" 2>&1 | grep -qF 'plugin registered' && break
+  docker logs "$name" 2>&1 | grep -qF 'prices refreshed' && break
   sleep 1
 done
 docker logs "$name" 2>&1 | "$root/scripts/check_log.sh" "$expected"

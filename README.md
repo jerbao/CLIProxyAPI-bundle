@@ -35,6 +35,8 @@ plugins:
 
 The proxy logs `pluginhost: plugin registered plugin_id=cliproxy-usage-telemetry` on startup.
 
+It also adds list prices to `GET /v1/models`, read from [models.dev](https://models.dev/api.json) at start and every 24 h (needs HTTPS egress). Optional keys under `plugins.configs.cliproxy-usage-telemetry`: `pricing_source_url`, `pricing_refresh_hours`, and `pricing` (per-model overrides, USD per token, for models the source does not cover).
+
 ## Checks
 
 ```bash

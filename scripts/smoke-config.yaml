@@ -17,14 +17,10 @@ plugins:
   configs:
     cliproxy-usage-telemetry:
       enabled: true
-      # USD per token. Anthropic list prices; input_cache_write_1h = 2x prompt.
+      # Real models.dev sample: claude-opus-5-5 must be priced from it, not from the overrides below.
+      pricing_source_url: file:///CLIProxyAPI/models-dev.json
+      # USD per token. Overrides for models the source does not cover; input_cache_write_1h = 2x prompt.
       pricing:
-        claude-opus-5-5:
-          prompt: "0.000004"
-          completion: "0.00002"
-          input_cache_read: "0.0000002"
-          input_cache_write: "0.000005"
-          input_cache_write_1h: "0.000008"
         claude-sonnet-5-5:
           prompt: "0.000002"
           completion: "0.00001"

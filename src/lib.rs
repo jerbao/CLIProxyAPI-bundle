@@ -1,7 +1,9 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::catch_unwind;
 use std::ptr;
-use std::sync::RwLock;
+use std::sync::{Arc, Once, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod pricing;
 
@@ -10,7 +12,7 @@ const ABI_VERSION: u32 = 1;
 const REGISTRATION: &str = concat!(
     r#"{"ok":true,"result":{"schema_version":1,"metadata":{"Name":"cliproxy-usage-telemetry","Version":""#,
     env!("CARGO_PKG_VERSION"),
-    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[{"Name":"pricing","Type":"object","Default":null,"EnumValues":null,"Description":"Map of model id to OpenRouter-style USD-per-token price strings (prompt, completion, input_cache_read, input_cache_write, input_cache_write_1h), added as `pricing` to matching /v1/models entries."}]},"capabilities":{"usage_plugin":true,"response_interceptor":true}}}"#
+    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[{"Name":"pricing","Type":"object","Default":null,"EnumValues":null,"Description":"Map of model id to OpenRouter-style USD-per-token price strings (prompt, completion, input_cache_read, input_cache_write, input_cache_write_1h), added as `pricing` to matching /v1/models entries. Overrides the price source per model."},{"Name":"pricing_source_url","Type":"string","Default":"https://models.dev/api.json","EnumValues":null,"Description":"models.dev api.json to read anthropic and openai list prices from (https:// or file://)."},{"Name":"pricing_refresh_hours","Type":"integer","Default":24,"EnumValues":null,"Description":"Hours between price downloads."}]},"capabilities":{"usage_plugin":true,"response_interceptor":true}}}"#
 );
 const ACK: &str = r#"{"ok":true,"result":{}}"#;
 
@@ -36,21 +38,98 @@ fn error(code: &str, message: &str) -> String {
     serde_json::json!({"ok": false, "error": {"code": code, "message": message}}).to_string()
 }
 
-static PRICING: RwLock<Option<pricing::Table>> = RwLock::new(None);
+static CONFIG: RwLock<Option<pricing::Config>> = RwLock::new(None);
+// last good table from the price source; kept when a refresh fails
+static SOURCE: RwLock<Option<pricing::Table>> = RwLock::new(None);
+static REFRESHER: Once = Once::new();
+
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return std::fs::read(path).map_err(|e| e.to_string());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        // ring instead of aws-lc-rs: aws-lc needs cmake and, built on a newer host, glibc 2.38 symbols the proxy image lacks.
+        // Post-quantum key exchange (the deprecation reason) does not matter for reading public prices.
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    #[allow(deprecated)]
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(64 << 20)
+        .read_to_vec()
+        .map_err(|e| e.to_string())
+}
+
+/// Downloads prices at start and every `pricing_refresh_hours`, or sooner when the source URL changes.
+fn refresh_loop() {
+    let mut last: Option<(String, Instant)> = None;
+    loop {
+        let Some(config) = CONFIG.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        let due = last.as_ref().is_none_or(|(url, at)| {
+            *url != config.source_url
+                || at.elapsed() >= Duration::from_secs(config.refresh_hours * 3600)
+        });
+        if !due {
+            thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+        let url = config.source_url;
+        match fetch(&url).and_then(|body| pricing::table_from_models_dev(&body)) {
+            Ok(table) => {
+                eprintln!(
+                    "cliproxy-usage-telemetry: prices refreshed from {url}: {} models",
+                    table.len()
+                );
+                *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(table);
+            }
+            Err(e) => eprintln!(
+                "cliproxy-usage-telemetry: price refresh from {url} failed, keeping previous prices: {e}"
+            ),
+        }
+        last = Some((url, Instant::now()));
+    }
+}
 
 fn handle(method: &str, payload: &[u8]) -> (String, i32) {
     match method {
-        "plugin.register" | "plugin.reconfigure" => match pricing::table_from_lifecycle(payload) {
-            Ok(table) => {
-                *PRICING.write().unwrap_or_else(|e| e.into_inner()) = Some(table);
+        "plugin.register" | "plugin.reconfigure" => match pricing::config_from_lifecycle(payload) {
+            Ok(config) => {
+                *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
+                REFRESHER.call_once(|| {
+                    // never on the request path: the first table arrives a few seconds after start
+                    let _ = thread::Builder::new()
+                        .name("cliproxy-prices".to_owned())
+                        .spawn(|| {
+                            let _ = catch_unwind(refresh_loop);
+                        });
+                });
                 (REGISTRATION.to_owned(), 0)
             }
             Err(e) => (error("invalid_config", &e), 1),
         },
         "response.intercept_after" => {
-            let table = PRICING.read().unwrap_or_else(|e| e.into_inner());
-            let result = match table.as_ref() {
-                Some(table) => pricing::intercept(payload, table),
+            let config = CONFIG.read().unwrap_or_else(|e| e.into_inner());
+            let source = SOURCE.read().unwrap_or_else(|e| e.into_inner());
+            let empty = pricing::Table::new();
+            let result = match config.as_ref() {
+                Some(config) => pricing::intercept(
+                    payload,
+                    &config.overrides,
+                    source.as_ref().unwrap_or(&empty),
+                ),
                 None => serde_json::json!({}),
             };
             (format!(r#"{{"ok":true,"result":{result}}}"#), 0)

@@ -1,39 +1,131 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub type Table = Map<String, Value>;
 
-/// Reads `pricing` from the plugin's `config_yaml` (base64 YAML inside the lifecycle request).
-pub fn table_from_lifecycle(payload: &[u8]) -> Result<Table, String> {
+pub const DEFAULT_SOURCE_URL: &str = "https://models.dev/api.json";
+// first-party providers only; resellers on models.dev list the same ids at their own prices
+const SOURCE_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub overrides: Table,
+    pub source_url: String,
+    pub refresh_hours: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            overrides: Table::new(),
+            source_url: DEFAULT_SOURCE_URL.to_owned(),
+            refresh_hours: 24,
+        }
+    }
+}
+
+/// Reads the plugin's `config_yaml` (base64 YAML inside the lifecycle request).
+pub fn config_from_lifecycle(payload: &[u8]) -> Result<Config, String> {
+    let mut config = Config::default();
     if payload.is_empty() {
-        return Ok(Table::new());
+        return Ok(config);
     }
     let request: Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
     let Some(encoded) = request.get("config_yaml").and_then(Value::as_str) else {
-        return Ok(Table::new());
+        return Ok(config);
     };
     let yaml = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
-    let config: Value = serde_norway::from_slice(&yaml).map_err(|e| e.to_string())?;
-    match config.get("pricing") {
-        None | Some(Value::Null) => Ok(Table::new()),
-        Some(Value::Object(table)) => Ok(table.clone()),
-        Some(_) => Err("pricing must be a map of model id to prices".to_owned()),
+    let raw: Value = serde_norway::from_slice(&yaml).map_err(|e| e.to_string())?;
+    match raw.get("pricing") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(table)) => config.overrides = table.clone(),
+        Some(_) => return Err("pricing must be a map of model id to prices".to_owned()),
     }
+    match raw.get("pricing_source_url") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(url)) if !url.is_empty() => config.source_url = url.clone(),
+        Some(_) => return Err("pricing_source_url must be a non-empty string".to_owned()),
+    }
+    match raw.get("pricing_refresh_hours") {
+        None | Some(Value::Null) => {}
+        Some(v) => match v.as_u64() {
+            Some(h) if h > 0 => config.refresh_hours = h,
+            _ => return Err("pricing_refresh_hours must be a positive integer".to_owned()),
+        },
+    }
+    Ok(config)
+}
+
+/// Builds the price table from a models.dev `api.json`: `anthropic` and `openai` models that have a `cost`.
+pub fn table_from_models_dev(json: &[u8]) -> Result<Table, String> {
+    let doc: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let mut table = Table::new();
+    for provider in SOURCE_PROVIDERS {
+        let models = doc
+            .pointer(&format!("/{provider}/models"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("models.dev document has no {provider}.models"))?;
+        for (id, model) in models {
+            if let Some(price) = model.get("cost").and_then(openrouter_price) {
+                table.entry(id.clone()).or_insert(price);
+            }
+        }
+    }
+    if table.is_empty() {
+        return Err("models.dev document has no priced model".to_owned());
+    }
+    Ok(table)
+}
+
+/// models.dev `cost` (USD per 1M tokens) to OpenRouter `pricing` (USD per token, as strings).
+/// Context `tiers` are ignored: the top-level numbers are the base price.
+fn openrouter_price(cost: &Value) -> Option<Value> {
+    let usd = |k: &str| cost.get(k).and_then(Value::as_f64);
+    let input = usd("input")?;
+    let mut price = Map::new();
+    let mut put = |k: &str, v: Option<f64>| {
+        if let Some(v) = v {
+            price.insert(k.to_owned(), json!(per_token(v)));
+        }
+    };
+    put("prompt", Some(input));
+    put("completion", Some(usd("output")?));
+    put("input_cache_read", usd("cache_read"));
+    put("input_cache_write", usd("cache_write"));
+    // 1h cache writes bill at 2x the input price
+    put("input_cache_write_1h", Some(input * 2.0));
+    Some(Value::Object(price))
+}
+
+// 12 decimals keeps every list price exact and drops float noise (0.2 / 1e6 = 2.0000000000000002e-7)
+fn per_token(per_million: f64) -> String {
+    let s = format!("{:.12}", per_million / 1e6);
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Override first, then the source by exact id, then the source without a `-YYYYMMDD` suffix.
+fn price_for<'a>(id: &str, overrides: &'a Table, source: &'a Table) -> Option<&'a Value> {
+    overrides.get(id).or_else(|| source.get(id)).or_else(|| {
+        let (base, date) = id.rsplit_once('-')?;
+        (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| source.get(base))
+            .flatten()
+    })
 }
 
 /// Returns the `result` of a `response.intercept_after` call. `{}` keeps the host's body.
-pub fn intercept(payload: &[u8], table: &Table) -> Value {
-    let body = (!table.is_empty())
-        .then(|| priced_body(payload, table))
+pub fn intercept(payload: &[u8], overrides: &Table, source: &Table) -> Value {
+    let body = (!overrides.is_empty() || !source.is_empty())
+        .then(|| priced_body(payload, overrides, source))
         .flatten();
     match body {
-        Some(body) => serde_json::json!({ "Body": STANDARD.encode(body) }),
-        None => serde_json::json!({}),
+        Some(body) => json!({ "Body": STANDARD.encode(body) }),
+        None => json!({}),
     }
 }
 
-fn priced_body(payload: &[u8], table: &Table) -> Option<Vec<u8>> {
+fn priced_body(payload: &[u8], overrides: &Table, source: &Table) -> Option<Vec<u8>> {
     let request: Value = serde_json::from_slice(payload).ok()?;
     if request.get("Kind")?.as_str()? != "model_list" {
         return None;
@@ -45,14 +137,14 @@ fn priced_body(payload: &[u8], table: &Table) -> Option<Vec<u8>> {
         let Some(model) = model.as_object_mut() else {
             continue;
         };
-        // an upstream price wins over the configured one
+        // an upstream price wins over ours
         if model.contains_key("pricing") {
             continue;
         }
         let Some(price) = model
             .get("id")
             .and_then(Value::as_str)
-            .and_then(|id| table.get(id))
+            .and_then(|id| price_for(id, overrides, source))
         else {
             continue;
         };
@@ -71,13 +163,15 @@ mod tests {
     fn table() -> Table {
         let yaml = "enabled: true\npricing:\n  claude-opus-5-5:\n    prompt: \"0.000004\"\n    completion: \"0.00002\"\n";
         let req = json!({ "config_yaml": STANDARD.encode(yaml), "schema_version": 12 });
-        table_from_lifecycle(req.to_string().as_bytes()).unwrap()
+        config_from_lifecycle(req.to_string().as_bytes())
+            .unwrap()
+            .overrides
     }
 
     fn call(kind: &str, body: &Value, table: &Table) -> Value {
         let req =
             json!({ "Kind": kind, "Body": STANDARD.encode(body.to_string()), "StatusCode": 200 });
-        intercept(req.to_string().as_bytes(), table)
+        intercept(req.to_string().as_bytes(), table, &Table::new())
     }
 
     fn decoded(result: &Value) -> Value {
@@ -115,23 +209,79 @@ mod tests {
         assert_eq!(call("model_list", &body, &Table::new()), json!({}));
         let priced = json!({ "data": [{ "id": "claude-opus-5-5", "pricing": { "prompt": "1" } }] });
         assert_eq!(call("model_list", &priced, &table()), json!({}));
-        assert_eq!(intercept(b"not json", &table()), json!({}));
+        assert_eq!(intercept(b"not json", &table(), &Table::new()), json!({}));
         let bad = json!({ "Kind": "model_list", "Body": STANDARD.encode("[1]") });
-        assert_eq!(intercept(bad.to_string().as_bytes(), &table()), json!({}));
+        assert_eq!(
+            intercept(bad.to_string().as_bytes(), &table(), &Table::new()),
+            json!({})
+        );
     }
 
     #[test]
     fn lifecycle_config() {
         assert_eq!(table().len(), 1);
-        assert!(table_from_lifecycle(b"").unwrap().is_empty());
+        assert_eq!(config_from_lifecycle(b"").unwrap(), Config::default());
         let no_pricing = json!({ "config_yaml": STANDARD.encode("enabled: true\n") });
-        assert!(
-            table_from_lifecycle(no_pricing.to_string().as_bytes())
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            config_from_lifecycle(no_pricing.to_string().as_bytes()).unwrap(),
+            Config::default()
         );
-        let wrong = json!({ "config_yaml": STANDARD.encode("pricing: [1]\n") });
-        assert!(table_from_lifecycle(wrong.to_string().as_bytes()).is_err());
+        for wrong in [
+            "pricing: [1]\n",
+            "pricing_source_url: 5\n",
+            "pricing_refresh_hours: 0\n",
+        ] {
+            let req = json!({ "config_yaml": STANDARD.encode(wrong) });
+            assert!(
+                config_from_lifecycle(req.to_string().as_bytes()).is_err(),
+                "{wrong}"
+            );
+        }
+        let set = json!({ "config_yaml": STANDARD.encode("pricing_source_url: file:///x.json\npricing_refresh_hours: 6\n") });
+        let c = config_from_lifecycle(set.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            (c.source_url.as_str(), c.refresh_hours),
+            ("file:///x.json", 6)
+        );
+    }
+
+    #[test]
+    fn models_dev_sample() {
+        let source =
+            table_from_models_dev(include_bytes!("../tests/fixtures/models-dev-sample.json"))
+                .unwrap();
+        assert_eq!(
+            source["claude-opus-5-5"],
+            json!({ "prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.0000002", "input_cache_write": "0.000005", "input_cache_write_1h": "0.000008" })
+        );
+        // tiered: base price only
+        assert_eq!(source["gpt-5.5"]["prompt"], "0.000005");
+        assert!(!source.contains_key("gpt-image-2"));
+        assert!(!source.contains_key("ling-3.1-flash-free"));
+        let empty = Table::new();
+        assert!(price_for("claude-opus-4-5-20251101", &empty, &source).is_some());
+        assert!(price_for("claude-opus-4-5-2025110", &empty, &source).is_none());
+        let over = json!({ "claude-opus-5-5": { "prompt": "1" } });
+        let over = over.as_object().unwrap();
+        assert_eq!(
+            price_for("claude-opus-5-5", over, &source).unwrap()["prompt"],
+            "1"
+        );
+        assert!(table_from_models_dev(b"{}").is_err());
+        assert!(table_from_models_dev(b"not json").is_err());
+    }
+
+    #[test]
+    fn per_token_is_exact() {
+        for (m, t) in [
+            (4.0, "0.000004"),
+            (0.2, "0.0000002"),
+            (0.075, "0.000000075"),
+            (6.25, "0.00000625"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(per_token(m), t);
+        }
     }
 
     const KEYS: [&str; 5] = [
@@ -148,7 +298,9 @@ mod tests {
             yaml += &format!("    {k}: \"0.0000{}\"\n", i + 1);
         }
         let req = json!({ "config_yaml": STANDARD.encode(yaml) });
-        table_from_lifecycle(req.to_string().as_bytes()).unwrap()
+        config_from_lifecycle(req.to_string().as_bytes())
+            .unwrap()
+            .overrides
     }
 
     fn assert_full_price(model: &Value) {
@@ -198,7 +350,7 @@ mod tests {
         }
         let no_kind = json!({ "Body": STANDARD.encode(body.to_string()) });
         assert_eq!(
-            intercept(no_kind.to_string().as_bytes(), &full_table()),
+            intercept(no_kind.to_string().as_bytes(), &full_table(), &Table::new()),
             json!({})
         );
     }
@@ -221,7 +373,11 @@ mod tests {
             enc(r#"{"data":null}"#),
             enc(r#"{"data":{"id":"claude-opus-5-5"}}"#),
         ] {
-            assert_eq!(intercept(payload.as_bytes(), &t), json!({}), "{payload}");
+            assert_eq!(
+                intercept(payload.as_bytes(), &t, &Table::new()),
+                json!({}),
+                "{payload}"
+            );
         }
     }
 
