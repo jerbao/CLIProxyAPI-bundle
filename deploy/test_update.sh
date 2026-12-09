@@ -62,7 +62,7 @@ if command -v ss >/dev/null 2>&1; then
     if ss -ltn 2>/dev/null | grep -q ":$p\$"; then fail "host port $p is in use"; fi
   done
 fi
-if [[ -e .env || -e config.yaml ]]; then fail "deploy/ is not clean: remove .env and config.yaml first"; fi
+if [[ -e .env || -e config.yaml || -e auths || -e logs ]]; then fail "deploy/ is not clean: remove .env, config.yaml, auths/ and logs/ first"; fi
 if docker inspect cli-proxy-api >/dev/null 2>&1; then fail "container cli-proxy-api already exists"; fi
 
 trap cleanup EXIT
