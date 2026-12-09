@@ -30,7 +30,7 @@ pass() { echo "ok: $*"; }
 # Compose resolves ${BUNDLE_REF} from the environment before .env, so an inherited
 # BUNDLE_REF would make update.sh write .env and then deploy the old image anyway:
 # export a junk one so every scenario fails if update.sh stops unsetting it.
-export BUNDLE_REF="localhost:5000/cliproxy-bundle@sha256:$(printf '0%.0s' $(seq 1 64))"
+export BUNDLE_REF="localhost:5000/cliproxy-bundle@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 unset CLI_PROXY_CONFIG_PATH CLI_PROXY_AUTH_PATH CLI_PROXY_LOG_PATH
 
 cleanup() {
