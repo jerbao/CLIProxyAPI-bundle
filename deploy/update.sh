@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Usage: ./update.sh <tag>   e.g. ./update.sh v8.1.17-p0.1.0
+# Usage: ./update.sh <tag>   e.g. ./update.sh v8.1.18-p0.2.0
 # Pulls the tag, smokes it, switches the stack to its digest, and returns to the previous digest if the new one does not come up.
 # BUNDLE_REPO overrides the image repository; HEALTH_URL the health endpoint.
 set -euo pipefail
+# Compose prefers the shell over .env; the digest this script pins in .env must win.
+unset BUNDLE_REF
 
 tag="${1:?usage: update.sh <tag>}"
 repo="${BUNDLE_REPO:-ghcr.io/jerbao/cliproxy-bundle}"

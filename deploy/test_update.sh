@@ -28,8 +28,10 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
 
 # Compose resolves ${BUNDLE_REF} from the environment before .env, so an inherited
-# BUNDLE_REF would make update.sh write .env and then deploy the old image anyway.
-unset BUNDLE_REF CLI_PROXY_CONFIG_PATH CLI_PROXY_AUTH_PATH CLI_PROXY_LOG_PATH
+# BUNDLE_REF would make update.sh write .env and then deploy the old image anyway:
+# export a junk one so every scenario fails if update.sh stops unsetting it.
+export BUNDLE_REF="localhost:5000/cliproxy-bundle@sha256:$(printf '0%.0s' $(seq 1 64))"
+unset CLI_PROXY_CONFIG_PATH CLI_PROXY_AUTH_PATH CLI_PROXY_LOG_PATH
 
 cleanup() {
   docker compose down >/dev/null 2>&1 || true
@@ -40,8 +42,6 @@ cleanup() {
   for t in "$good_tag" "$bad_tag" "$nohealth_tag"; do docker rmi "$repo:$t" >/dev/null 2>&1 || true; done
   rm -rf "$work"
 }
-trap cleanup EXIT
-
 env_digest() { sed -n 's/^BUNDLE_REF=.*@//p' .env 2>/dev/null || true; }
 container_digest() { docker inspect --format '{{.Config.Image}}' cli-proxy-api 2>/dev/null | sed 's/.*@//' || true; }
 container_id() { docker inspect --format '{{.Id}}' cli-proxy-api 2>/dev/null || true; }
@@ -64,6 +64,8 @@ if command -v ss >/dev/null 2>&1; then
 fi
 if [[ -e .env || -e config.yaml ]]; then fail "deploy/ is not clean: remove .env and config.yaml first"; fi
 if docker inspect cli-proxy-api >/dev/null 2>&1; then fail "container cli-proxy-api already exists"; fi
+
+trap cleanup EXIT
 
 echo "== setup =="
 docker image inspect "$base" >/dev/null 2>&1 || docker build --build-arg CPA_TAG=v8.1.17 -t "$base" "$root"
