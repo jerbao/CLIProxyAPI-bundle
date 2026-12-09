@@ -18,9 +18,15 @@ ARG CPA_TAG
 COPY scripts/smoke-config.yaml /CLIProxyAPI/config.yaml
 COPY tests/fixtures/models-dev-sample.json /CLIProxyAPI/models-dev.json
 COPY scripts/check_log.sh scripts/check_models.sh /usr/local/bin/
-RUN ./CLIProxyAPI -config /CLIProxyAPI/config.yaml > /tmp/proxy.log 2>&1 & \
+# BuildKit runs without a process sandbox: a process left in the background outlives the step and keeps its port,
+# so each run takes a random port, requires its own proxy to still be alive, and stops it.
+RUN port=$(shuf -i 20000-60000 -n 1); [ -n "${port}" ] || exit 1; \
+    sed -i "s/^port: .*/port: ${port}/" /CLIProxyAPI/config.yaml; \
+    ./CLIProxyAPI -config /CLIProxyAPI/config.yaml > /tmp/proxy.log 2>&1 & pid=$!; \
     for _ in $(seq 1 30); do grep -q 'prices refreshed' /tmp/proxy.log && break; sleep 1; done; \
-    check_log.sh "${CPA_TAG}" < /tmp/proxy.log && check_models.sh
+    rc=0; check_log.sh "${CPA_TAG}" < /tmp/proxy.log && check_models.sh "${port}" || rc=1; \
+    kill -0 "${pid}" 2>/dev/null || { tail -20 /tmp/proxy.log; echo "smoke failed: proxy exited" >&2; rc=1; }; \
+    kill "${pid}" 2>/dev/null; exit "${rc}"
 
 # Default target. The mount makes the smoke stage a dependency without adding anything to the image,
 # so a failing smoke means no image exists to push.
