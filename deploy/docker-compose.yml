@@ -1,0 +1,17 @@
+services:
+  cli-proxy-api:
+    image: ${BUNDLE_REF:?run ./update.sh <tag>}
+    pull_policy: missing
+    container_name: cli-proxy-api
+    ports:
+      - "8317:8317"
+      - "8085:8085"
+      - "1455:1455"
+      - "54545:54545"
+      - "51121:51121"
+      - "11451:11451"
+    volumes:
+      - ${CLI_PROXY_CONFIG_PATH:-./config.yaml}:/CLIProxyAPI/config.yaml:z
+      - ${CLI_PROXY_AUTH_PATH:-./auths}:/root/.cli-proxy-api:z
+      - ${CLI_PROXY_LOG_PATH:-./logs}:/CLIProxyAPI/logs:z
+    restart: unless-stopped

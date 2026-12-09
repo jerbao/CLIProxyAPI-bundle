@@ -1,0 +1,9 @@
+port: 8317
+api-keys:
+  - change-me
+plugins:
+  enabled: true
+  dir: /CLIProxyAPI/plugins
+  configs:
+    cliproxy-usage-telemetry:
+      enabled: true
