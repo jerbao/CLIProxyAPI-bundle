@@ -299,6 +299,37 @@ fn a_failed_sweep_that_finished_also_counts_as_recent() {
     assert_eq!(g.begin(secs(3.0)), Begin::Fresh);
 }
 
+#[test]
+fn scheduled_full_sweep_starts_right_after_the_gemini_sweep_finishes() {
+    let mut g = Gate::new();
+    assert_eq!(g.begin_scheduled(), Begin::Start);
+    assert_eq!(g.begin_scheduled(), Begin::Join);
+    g.finish(secs(100.0));
+    // t+1s is inside MANUAL_MIN_AGE: begin() would answer Fresh here
+    assert_eq!(g.begin_scheduled(), Begin::Start);
+}
+
+#[test]
+fn scheduled_begin_during_a_running_sweep_joins_without_changing_state() {
+    let mut g = Gate::new();
+    assert_eq!(g.begin_scheduled(), Begin::Start);
+    for _ in 0..3 {
+        assert_eq!(g.begin_scheduled(), Begin::Join);
+        assert!(g.running());
+    }
+    g.finish(secs(1.0));
+    assert!(!g.running());
+    assert_eq!(g.begin_scheduled(), Begin::Start);
+}
+
+#[test]
+fn manual_begin_still_serves_fresh_within_min_age_after_a_scheduled_sweep() {
+    let mut g = Gate::new();
+    assert_eq!(g.begin_scheduled(), Begin::Start);
+    g.finish(secs(100.0));
+    assert_eq!(g.begin(secs(101.0)), Begin::Fresh);
+}
+
 // ---- Codex headers (codex-rs/codex-api/src/rate_limits.rs: used-percent, window-minutes, reset-at in epoch seconds) ----
 
 fn codex_snapshot() -> Value {
