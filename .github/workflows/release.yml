@@ -149,6 +149,95 @@ jobs:
             echo "- \`$HARBOR_IMAGE@$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  gptload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, cliproxy-bundle-ci]
+    timeout-minutes: 60
+    env:
+      GPTLOAD_GHCR_IMAGE: ghcr.io/jerbao/gpt-load-bundle
+      GPTLOAD_HARBOR_IMAGE: harbor.jerb.net/apps/gpt-load-bundle
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/tbphp/gpt-load/releases/latest | jq -r .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          plugin=$(tr -d '[:space:]' < gptload/plugin/VERSION)
+          [[ "$plugin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          {
+            echo "tag=$tag"
+            echo "image_tag=$tag-p$plugin"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@v3
+        with:
+          registry: harbor.jerb.net
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Skip if already published
+        id: exists
+        env:
+          REF: ${{ env.GPTLOAD_GHCR_IMAGE }}:${{ steps.tags.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if out=$(docker buildx imagetools inspect "$REF" 2>&1); then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$REF already exists, nothing to do" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+
+      - name: Connect to the cluster BuildKit
+        if: steps.exists.outputs.published == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx rm ci >/dev/null 2>&1 || true
+          docker buildx create --name ci --driver remote "$BUILDER" --use
+          docker buildx inspect ci
+
+      # The patch, the build and the smoke run as Dockerfile stages; a failing stage stops before anything is pushed.
+      - name: Patch, build and smoke
+        if: steps.exists.outputs.published == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx build --builder ci --platform linux/amd64 --progress plain -f gptload/Dockerfile \
+            --build-arg "GPTLOAD_TAG=${{ steps.tags.outputs.tag }}" \
+            --target smoke --output type=cacheonly .
+
+      - name: Push
+        if: steps.exists.outputs.published == 'false'
+        run: |
+          set -euo pipefail
+          docker buildx build --builder ci --platform linux/amd64 --push -f gptload/Dockerfile \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            --build-arg "GPTLOAD_TAG=${{ steps.tags.outputs.tag }}" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$GPTLOAD_GHCR_IMAGE:${{ steps.tags.outputs.image_tag }}" \
+            -t "$GPTLOAD_HARBOR_IMAGE:${{ steps.tags.outputs.image_tag }}" .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "### ${{ steps.tags.outputs.image_tag }}"
+            echo "- digest: \`$digest\`"
+            echo "- \`$GPTLOAD_GHCR_IMAGE@$digest\`"
+            echo "- \`$GPTLOAD_HARBOR_IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   native:
     needs: tags
     if: needs.tags.outputs.native_published == 'false'
