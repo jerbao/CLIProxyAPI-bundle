@@ -4,6 +4,7 @@
 import base64
 import ctypes
 import json
+import os
 import sys
 
 
@@ -45,7 +46,22 @@ def main(path):
 
     record = json.dumps({"RequestID": "r1", "TraceID": "abcd1234", "Latency": 1500000000}).encode()
     assert call(api, b"usage.handle", record) == (0, {"ok": True, "result": {}})
-    assert call(api, b"usage.handle") == (0, {"ok": True, "result": {}})
+    code, body = call(api, b"usage.handle")
+    assert code == 1 and body["error"]["code"] == "invalid_record", body
+
+    code, body = call(api, b"management.register")
+    assert code == 0 and body["result"] == {"routes": [], "resources": []}, body
+    os.environ["CLIPROXY_USAGE_KEYS"] = "abi-key"
+    assert call(api, b"plugin.reconfigure")[0] == 0
+    code, body = call(api, b"management.register")
+    assert [r["Path"] for r in body["result"]["resources"]] == ["/usage", "/usage/refresh"], body
+    usage = lambda headers: call(api, b"management.handle", json.dumps(
+        {"Method": "GET", "Path": "/v0/resource/plugins/cliproxy-usage-telemetry/usage", "Headers": headers}).encode())[1]["result"]
+    assert usage({})["StatusCode"] == 401
+    assert usage({"Authorization": ["Bearer wrong"]})["StatusCode"] == 401
+    ok = usage({"Authorization": ["Bearer abi-key"]})
+    snapshot = json.loads(base64.b64decode(ok["Body"]))
+    assert ok["StatusCode"] == 200 and snapshot["schema"] == 1 and "usage" in snapshot, ok
 
     b64 = lambda raw: base64.b64encode(raw).decode()
     price = {"prompt": "0.000004"}

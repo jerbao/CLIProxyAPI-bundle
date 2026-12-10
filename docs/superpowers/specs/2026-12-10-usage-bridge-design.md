@@ -94,7 +94,7 @@ Why not disk: nothing reads history, the Kubernetes pod is `Recreate` with a sin
 
 ### 3. Quota windows without the management key
 
-A background thread, started at registration like the price refresher (`src/lib.rs:107-119`), refreshes a snapshot every 120 s:
+A background thread, started at registration like the price refresher, refreshes a snapshot every `plugins.configs.cliproxy-usage-telemetry.quota_refresh_seconds` (default 300 s, minimum 60 s; owner, 2026-12-10). The interval counts from the start of a sweep; a sweep that takes longer than the interval is followed by the next one right after it ends, never overlapping it. A failed sweep (the host has no auth inventory for the first moments after start) is retried after 5 s, doubling up to the interval. The 300 s only matter for accounts nobody uses: accounts in use are updated live from their response headers (below).
 
 1. `host.auth.list` for the inventory (provider, `auth_index`, disabled, `project_id`).
 2. `host.auth.get` per account for the credential JSON; the token is used for that one request and never stored or logged.
@@ -108,9 +108,18 @@ A background thread, started at registration like the price refresher (`src/lib.
 
 The plugin never refreshes a token. If the file's token is rejected (for example an antigravity refresh that failed), the account is `unavailable` with reason `Provider quota HTTP 401`, the same reason format as today; the proxy's own refresh loop fixes the file and the next sweep recovers.
 
-The GET serves the last snapshot, so it stays far inside the readers' 5 s and 2 s timeouts. On any failure the snapshot is replaced by `{"schema":1,"fetched_at":now,"providers":{},"status":"unavailable"}`, exactly like the sidecar, so an old success never looks current.
+The GET serves the last snapshot, so it stays far inside the readers' 5 s and 2 s timeouts. On a failed inventory the snapshot is replaced by `{"schema":1,"fetched_at":now,"providers":{},"status":"unavailable"}`, exactly like the sidecar, so an old success never looks current; a failed probe only marks its own account.
 
-Probes run one after another with a 10 s cap each: 7 live accounts, at most 70 s per sweep, inside the 120 s loop. The snapshot has its own lock and the usage counters have theirs; the two never nest, so a probe never delays `usage.handle`.
+All accounts of a sweep are probed in parallel, each with a 10 s cap, so a sweep lasts about one probe. The snapshot has its own lock and the usage counters have theirs; the two never nest, and a probe holds neither, so a probe never delays `usage.handle`.
+
+**Live windows from response headers** (owner, 2026-12-10). Each `usage.handle` reads the rate-limit headers the host passes in `ResponseHeaders` and updates that account's windows in the snapshot at once. Only the window numbers are kept, never a header (AGENTS.md). What reaches the plugin, read from the CLIProxyAPI v8.1.19 source:
+
+- The host copies the upstream response headers of the attempt into every usage record (`internal/runtime/executor/helps/usage_helpers.go:705`, `logging.GetResponseHeaders`; set by `RecordAPIResponseMetadata` in the claude, codex, gemini and antigravity executors, e.g. `claude_executor_execute.go:353`, `codex_executor_execute.go:275`, `antigravity_executor_execute.go:453`) and delivers them unchanged (`internal/pluginhost/usage.go:48`). The Codex websocket path folds its `codex.rate_limits` event into the same `X-Codex-*` headers (`helps/codex_quota.go:65`).
+- claude: `anthropic-ratelimit-unified-5h-utilization` / `-7d-utilization` (fraction, 0.23 = 23 %) with `-5h-reset` / `-7d-reset` (epoch seconds) set the `5 hours` / `7 days` windows; `anthropic-ratelimit-unified-status: rejected` with `-representative-claim: five_hour|seven_day` and `-reset` sets that window to 100 % (the account becomes `limited`).
+- codex: `x-codex-primary-*` and `x-codex-secondary-*` (`used-percent`, `window-minutes`, `reset-at`) set the account windows; a bare `0` with neither length nor reset is no data.
+- gemini / antigravity: the upstream sends no quota header (the host only knows claude, codex and devin quota headers, `sdk/cliproxy/auth/quota_signals.go:18-24`), so these accounts follow the sweep only.
+
+**Manual refresh.** `GET /v0/resource/plugins/cliproxy-usage-telemetry/usage/refresh`, same key (resource routes accept GET only, `internal/pluginhost/management.go:212`). It starts a sweep and answers the snapshot when the sweep ends, waiting at most 12 s (the Hermes caller times out at 15 s inside a 20 s budget); past that it answers the newest snapshot it has, with its real `fetched_at`, and the sweep keeps running. A sweep that ended less than 10 s ago is served as is; a running sweep is joined, never doubled.
 
 ### 4. Authentication
 
@@ -119,7 +128,7 @@ See `docs/adr/001-usage-bridge-authentication.md`. In short:
 - The plugin reads `CLIPROXY_USAGE_KEYS` (comma separated, so rotation can accept two values) from the proxy's process environment. It is a plain env var on every platform; how it gets there is the deploy's job (section 8).
 - Hermes reads `CLIPROXY_USAGE_KEY`, the same value, through its usual env lookup.
 - The plugin compares in constant time against each accepted key, answers `401 {"error":"unauthorized"}` with no detail on a mismatch, and never logs a key.
-- **Fail closed:** if `CLIPROXY_USAGE_KEYS` is missing or empty, `management.register` declares no resource route and the plugin logs one warning through `host.log`. The path then answers 404 and nothing is readable.
+- **Fail closed:** if `CLIPROXY_USAGE_KEYS` is missing or empty, `management.register` declares no resource route and the plugin logs one warning through `host.log`. The paths then answer 404 and nothing is readable. With the key, `/usage` and `/usage/refresh` are both registered and both need it.
 - The key is not in `plugins.configs`: that subtree lives in `config.yaml`, which is in Git in the Kubernetes deploy.
 - The usage key must differ from the management key (`MANAGEMENT_PASSWORD`). A leaked usage key reads numbers; a leaked management key reads and changes credentials.
 

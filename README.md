@@ -37,6 +37,8 @@ The proxy logs `pluginhost: plugin registered plugin_id=cliproxy-usage-telemetry
 
 It also adds list prices to `GET /v1/models`, read from [models.dev](https://models.dev/api.json) at start and every 24 h (needs HTTPS egress). Optional keys under `plugins.configs.cliproxy-usage-telemetry`: `pricing_source_url`, `pricing_refresh_hours`, and `pricing` (per-model overrides, USD per token, for models the source does not cover).
 
+With `CLIPROXY_USAGE_KEYS` set in the proxy's environment (comma separated, so a rotation can accept two keys), it publishes quota windows and usage per account at `GET /v0/resource/plugins/cliproxy-usage-telemetry/usage` and runs a sweep on demand at `.../usage/refresh`; both need `Authorization: Bearer <key>`. Without the variable neither route exists (404). Quotas are read from the providers every `quota_refresh_seconds` (default 300, minimum 60) and, for claude and codex accounts in use, from the rate-limit headers of each response. Design: `docs/superpowers/specs/2026-12-10-usage-bridge-design.md`.
+
 ## Docker install and update
 
 ```bash
