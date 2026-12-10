@@ -1,6 +1,10 @@
 # Pendências
 
-- [ ] 2026-12-10 src/quota.rs:523: only the Codex account windows (x-codex-primary/secondary-*) update live; additional limits (x-codex-<name>-*) wait for the sweep. limite: a model-scope Codex window of an account in use can lag up to quota_refresh_seconds (300 s); the account state is unaffected. gatilho: homologation t_1cdb40bd shows which x-codex-<name>-* headers reach the plugin with a real codex account and whether -limit-name matches the /wham/usage limit_name. origem: t_a8d2694d. card: t_e55eeb0b
+- [ ] 2026-12-10 src/lib.rs:343: a `GET .../usage/refresh` that lands while the gemini sweep runs joins it, so claude and codex rows can be quota_refresh_seconds (300 s) old. limite: in up to ~10 s of every 60 s window the manual refresh answers without re-reading claude/codex, the same as a plain /usage. gatilho: Hermes complains of stale data on `/quota refresh`, or the reviewer (t_8d200fd8) asks for a full sweep. origem: t_a8d2694d (3ea5341). card: t_d019e25e
+
+- [ ] 2026-12-10 src/quota.rs:7: gemini_quota_refresh_seconds defaults to 60 s, one quota call per gemini/antigravity account per minute instead of one per 300 s. limite: if Google rate-limits, the account shows `unavailable` with `Provider quota HTTP 429` and has no window until the next sweep. gatilho: a real gemini/antigravity account exists (prod 8318 has `"gemini":{"accounts":[]}`) and the measurement shows 429. origem: t_a8d2694d (3ea5341). card: t_23e0b8e2
+
+- [ ] 2026-12-10 src/quota.rs:550: only the Codex account windows (x-codex-primary/secondary-*) update live; additional limits (x-codex-<name>-*) wait for the sweep. limite: a model-scope Codex window of an account in use can lag up to quota_refresh_seconds (300 s); the account state is unaffected. gatilho: homologation t_1cdb40bd shows which x-codex-<name>-* headers reach the plugin with a real codex account and whether -limit-name matches the /wham/usage limit_name. origem: t_a8d2694d. card: t_e55eeb0b
 
 - [ ] 2026-12-10 docs/superpowers/specs/2026-12-10-usage-bridge-design.md:193: the plugin is built and released for linux/amd64 only; the design needs it on macOS and Windows too. limite: the usage bridge runs only on Linux until .dylib/.dll artifacts exist. gatilho: the bridge is implemented and the owner approves macOS/Windows runners. origem: t_5838663a. card: t_8797a69b
 

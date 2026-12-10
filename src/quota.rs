@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 pub const DEFAULT_REFRESH_SECONDS: u64 = 300;
 // gemini and antigravity send no quota header, so their accounts are read on their own, faster loop
+// shortcut: 60 s is one quota call per gemini account per minute; raise it if Google answers 429 on retrieveUserQuota
 pub const DEFAULT_GEMINI_REFRESH_SECONDS: u64 = 60;
 pub const MIN_REFRESH_SECONDS: u64 = 60;
 const FAMILIES: [&str; 3] = ["claude", "codex", "gemini"];

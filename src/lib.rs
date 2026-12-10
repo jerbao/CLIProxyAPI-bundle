@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
+mod gemini_interval_tests;
+#[cfg(test)]
 mod price_refresh_tests;
 mod pricing;
 mod quota;
@@ -338,6 +340,7 @@ fn serve(payload: &[u8]) -> String {
         return http(401, &json!({"error": "unauthorized"}));
     }
     let path = request["Path"].as_str().unwrap_or("");
+    // shortcut: a refresh that lands on a running gemini sweep joins it, so claude and codex rows can be quota_refresh_seconds old; wait for that sweep and then run a full one if Hermes complains
     if path.ends_with("/usage/refresh") {
         if trigger_sweep(None) != refresh::Begin::Fresh {
             wait_sweep(Some(MANUAL_WAIT));
