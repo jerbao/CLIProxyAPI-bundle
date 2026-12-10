@@ -1,6 +1,6 @@
 # Move the subscription gateway from CLIProxyAPI to GPT-Load
 
-Status: direction approved by the owner on 2026-12-10 (chat); this document waits for his review before any code.
+Status: approved by the owner on 2026-12-10 (decisions D1–D7). Phases 1 and 2 ship together.
 
 Repository: `jerbao/CLIProxyAPI-bundle`. It keeps its role (one tested image, rebuilt for every upstream release), with GPT-Load as the base instead of CLIProxyAPI.
 
@@ -31,6 +31,9 @@ Repository: `jerbao/CLIProxyAPI-bundle`. It keeps its role (one tested image, re
 - **D2 — CLIProxyAPI leaves the path.** The owner uses neither Kimi nor Meta, so nothing needs the CPA server.
 - **D3 — authentication by AccessKey.** The plugin's routes accept only the AccessKey ids listed in its config (Hermes's key). No key of its own: ADR 001 is superseded.
 - **D4 — human names from GPT-Load's alias.** Label = `name`, else the account email, else `<Family> <short id>`. `accountNames` in the Hermes config becomes optional.
+- **D5 — Hermes switches between subscription and paid API.** Subscription and API keys live in separate GPT-Load groups with no failover between them; Hermes's fallback chain moves from one route to the other, so it knows when the cache is lost.
+- **D6 — cutover in one window.** Scale CPA to 0, import its auth files into GPT-Load, switch Hermes and Open WebUI in one rollout (section 6).
+- **D7 — phases 1 and 2 together.** Account toggle and rename in the desktop app and compaction before a quota-driven switch ship with the gateway.
 
 ## Design
 
@@ -119,8 +122,8 @@ Name `nyra`, so routes live under `/plugins/nyra/`.
 - Provider routes `cli-proxy-*` point at `http://gpt-load.gpt-load.svc.cluster.local:3001/v1` with Hermes's AccessKey.
 - `proxy_usage.url` = the GPT-Load origin, `proxy_usage.path` = `/plugins/nyra/usage`, `proxy_usage.refresh_path` = `/plugins/nyra/usage/refresh`; `CLIPROXY_USAGE_KEY` = Hermes's AccessKey. The readers already send the key as `Authorization: Bearer` (branches `feature/usage-bridge-reader` in hermes-kubernetes and `feature/usage-bridge-cutover` in hermes-pessoal).
 - Readers use the payload `label` when `accountNames` has no match.
-- The quota plugin's desktop panel gains enable/disable and rename, calling the two account routes. (Phase 2.)
-- Compact before a provider switch (phase 2): the switch between subscription and paid API happens in Hermes, so GPT-Load groups for subscription and API stay separate, with no failover between them. The quota plugin, knowing a window is at 100 %, compacts the context and then moves to the fallback route. `docs/proxy-quotas.md:59` ("Telemetry never changes model routing") is rewritten in the same change.
+- The quota plugin's desktop panel gains enable/disable and rename, calling the two account routes through the plugin's own backend (the AccessKey never reaches the browser).
+- Compact before a quota-driven switch (D5, D7). Core today: `settle_unrecovered_error` → `try_activate_fallback` (`agent/chat_completion_helpers.py:1970`) → `_arm_fallback_restart` → the restart re-runs preflight (`agent/turn_iteration_prep.py:525-546`), which compresses only above the threshold. A minimal patch in hermes-kubernetes adds one plugin hook, `on_fallback_activated(reason, from_provider, from_model, to_provider, to_model)`; a truthy `{"compact": true}` arms one forced compaction pass in that preflight (same `_compress_context` call as `_engine_preflight_maintenance`, `agent/turn_context_compaction.py:486-526`, `trigger="fallback_switch"`). The quota plugin answers `compact` only when the reason is `rate_limit` or `billing` and the source route is a subscription route whose account has a window at 100 % (or whose error says the quota is exhausted). Transient errors never compact. `docs/proxy-quotas.md:59` ("Telemetry never changes model routing") is rewritten in the same change.
 
 ### 6. Cutover without losing accounts
 
