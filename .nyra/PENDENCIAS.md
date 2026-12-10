@@ -1,6 +1,6 @@
 # Pendências
 
-- [ ] 2026-12-10 src/lib.rs:343: a `GET .../usage/refresh` that lands while the gemini sweep runs joins it, so claude and codex rows can be quota_refresh_seconds (300 s) old. limite: in up to ~10 s of every 60 s window the manual refresh answers without re-reading claude/codex, the same as a plain /usage. gatilho: Hermes complains of stale data on `/quota refresh`, or the reviewer (t_8d200fd8) asks for a full sweep. origem: t_a8d2694d (3ea5341). card: t_d019e25e
+- [ ] 2026-12-10 src/lib.rs:349: a `GET .../usage/refresh` that lands while the gemini sweep runs joins it, so claude and codex rows can be quota_refresh_seconds (300 s) old. limite: in up to ~10 s of every 60 s window the manual refresh answers without re-reading claude/codex, the same as a plain /usage. gatilho: Hermes complains of stale data on `/quota refresh`, or the reviewer (t_8d200fd8) asks for a full sweep. origem: t_a8d2694d (3ea5341). card: t_d019e25e
 
 - [ ] 2026-12-10 src/quota.rs:7: gemini_quota_refresh_seconds defaults to 60 s, one quota call per gemini/antigravity account per minute instead of one per 300 s. limite: if Google rate-limits, the account shows `unavailable` with `Provider quota HTTP 429` and has no window until the next sweep. gatilho: a real gemini/antigravity account exists (prod 8318 has `"gemini":{"accounts":[]}`) and the measurement shows 429. origem: t_a8d2694d (3ea5341). card: t_23e0b8e2
 
