@@ -1,6 +1,8 @@
 # Builds the CLIProxyAPI image with the plugin inside, proves it loads, then pushes it to GHCR and Harbor.
-# Never add pull_request or pull_request_target: the repository is public and the runner is self-hosted
-# inside the cluster, so only code already on main may run here.
+# Builds the macOS and Windows plugin on GitHub-hosted runners, proves the upstream release binary of each
+# OS registers it, then attaches the files to a GitHub release named like the image tag.
+# Never add pull_request or pull_request_target: the repository is public and the image runner is self-hosted
+# inside the cluster, so only code already on main may run there. Jobs that publish run only on main.
 name: Release
 
 on:
@@ -33,7 +35,43 @@ env:
   CARGO_BUILD_JOBS: '6'
 
 jobs:
+  tags:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tags.outputs.tag }}
+      image_tag: ${{ steps.tags.outputs.image_tag }}
+      is_latest: ${{ steps.tags.outputs.is_latest }}
+      plugin: ${{ steps.tags.outputs.plugin }}
+      native_published: ${{ steps.tags.outputs.native_published }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tags
+        id: tags
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest | jq -r .tag_name)
+          tag="${INPUT_TAG:-$latest}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          plugin=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$plugin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag-p$plugin")
+          [[ "$code" == 200 || "$code" == 404 ]]
+          {
+            echo "tag=$tag"
+            echo "image_tag=$tag-p$plugin"
+            echo "is_latest=$([[ "$tag" == "$latest" ]] && echo true || echo false)"
+            echo "plugin=$plugin"
+            echo "native_published=$([[ "$code" == 200 ]] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
   release:
+    needs: tags
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, cliproxy-bundle-ci]
     timeout-minutes: 60
     steps:
@@ -51,26 +89,10 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
 
-      - name: Resolve tags
-        id: tags
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          latest=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest | jq -r .tag_name)
-          tag="${INPUT_TAG:-$latest}"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          plugin=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [[ "$plugin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "image_tag=$tag-p$plugin" >> "$GITHUB_OUTPUT"
-          echo "is_latest=$([[ "$tag" == "$latest" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
       - name: Skip if already published
         id: exists
         env:
-          REF: ${{ env.GHCR_IMAGE }}:${{ steps.tags.outputs.image_tag }}
+          REF: ${{ env.GHCR_IMAGE }}:${{ needs.tags.outputs.image_tag }}
         run: |
           set -euo pipefail
           if out=$(docker buildx imagetools inspect "$REF" 2>&1); then
@@ -98,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx build --builder ci --platform linux/amd64 --progress plain \
-            --build-arg "CPA_TAG=${{ steps.tags.outputs.tag }}" \
+            --build-arg "CPA_TAG=${{ needs.tags.outputs.tag }}" \
             --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
             --target smoke --output type=cacheonly .
 
@@ -108,21 +130,106 @@ jobs:
         id: push
         run: |
           set -euo pipefail
-          tags=(-t "$GHCR_IMAGE:${{ steps.tags.outputs.image_tag }}" -t "$HARBOR_IMAGE:${{ steps.tags.outputs.image_tag }}")
-          if [[ "${{ steps.tags.outputs.is_latest }}" == true ]]; then
+          tags=(-t "$GHCR_IMAGE:${{ needs.tags.outputs.image_tag }}" -t "$HARBOR_IMAGE:${{ needs.tags.outputs.image_tag }}")
+          if [[ "${{ needs.tags.outputs.is_latest }}" == true ]]; then
             tags+=(-t "$GHCR_IMAGE:latest" -t "$HARBOR_IMAGE:latest")
           fi
           docker buildx build --builder ci --platform linux/amd64 --push \
             --metadata-file "$RUNNER_TEMP/meta.json" \
-            --build-arg "CPA_TAG=${{ steps.tags.outputs.tag }}" \
+            --build-arg "CPA_TAG=${{ needs.tags.outputs.tag }}" \
             --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             "${tags[@]}" .
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           {
-            echo "### ${{ steps.tags.outputs.image_tag }}"
+            echo "### ${{ needs.tags.outputs.image_tag }}"
             echo "- digest: \`$digest\`"
             echo "- \`$GHCR_IMAGE@$digest\`"
             echo "- \`$HARBOR_IMAGE@$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  native:
+    needs: tags
+    if: needs.tags.outputs.native_published == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, platform: darwin/amd64, upstream: darwin_amd64.tar.gz, lib: libcliproxy_usage_telemetry.dylib, ext: dylib, exe: '' }
+          - { runner: macos-latest, platform: darwin/arm64, upstream: darwin_aarch64.tar.gz, lib: libcliproxy_usage_telemetry.dylib, ext: dylib, exe: '' }
+          - { runner: windows-latest, platform: windows/amd64, upstream: windows_amd64.zip, lib: cliproxy_usage_telemetry.dll, ext: dll, exe: .exe }
+          - { runner: windows-11-arm, platform: windows/arm64, upstream: windows_aarch64.zip, lib: cliproxy_usage_telemetry.dll, ext: dll, exe: .exe }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.tags.outputs.tag }}
+      PLUGIN: ${{ needs.tags.outputs.plugin }}
+      FILE: cliproxy-usage-telemetry-v${{ needs.tags.outputs.plugin }}.${{ matrix.ext }}
+    # Relative paths only: GNU tar on the Windows runner reads "D:\..." as a remote host.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Download the upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="CLIProxyAPI_${TAG#v}_${{ matrix.upstream }}"
+          gh release download "$TAG" -R router-for-me/CLIProxyAPI -p "$archive" -D .cpa
+          cd .cpa
+          if [[ "$archive" == *.zip ]]; then 7z x -y "$archive" >/dev/null; else tar xzf "$archive"; fi
+
+      # the release binaries log the version without the leading v
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          mkdir -p .pkg/plugins/${{ matrix.platform }}
+          cp target/release/${{ matrix.lib }} ".pkg/plugins/${{ matrix.platform }}/$FILE"
+          scripts/smoke_native.sh "${TAG#v}" ".cpa/cli-proxy-api${{ matrix.exe }}" ".pkg/plugins/${{ matrix.platform }}/$FILE" "${{ matrix.platform }}"
+
+      # the archive holds plugins/<os>/<arch>/<file>, so it extracts next to the proxy binary
+      - name: Package
+        id: package
+        run: |
+          set -euo pipefail
+          name="cliproxy-usage-telemetry-v$PLUGIN-$(tr / - <<<"${{ matrix.platform }}").tar.gz"
+          mkdir -p dist
+          tar czf "dist/$name" -C .pkg plugins
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+
+  publish:
+    needs: [tags, native]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.tags.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          ls dist
+          [[ $(ls dist | wc -l) == 4 ]]
+          gh release create "$RELEASE" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$RELEASE" \
+            --notes "Plugin v${{ needs.tags.outputs.plugin }} for macOS and Windows, tested against CLIProxyAPI ${{ needs.tags.outputs.tag }}. Extract next to the proxy binary; it lands in plugins/<os>/<arch>/."
+          echo "### $RELEASE: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE" >> "$GITHUB_STEP_SUMMARY"
