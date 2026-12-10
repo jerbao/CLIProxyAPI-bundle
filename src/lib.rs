@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
+mod gemini_interval_tests;
+#[cfg(test)]
 mod price_refresh_tests;
 mod pricing;
 mod quota;
