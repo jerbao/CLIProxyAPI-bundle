@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: ./update.sh <tag>   e.g. ./update.sh v8.1.18-p0.2.0
+# Usage: ./update.sh <tag>   e.g. ./update.sh v8.1.20-p0.3.0
 # Pulls the tag, smokes it, switches the stack to its digest, and returns to the previous digest if the new one does not come up.
 # BUNDLE_REPO overrides the image repository; HEALTH_URL the health endpoint.
 set -euo pipefail

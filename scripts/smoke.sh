@@ -27,7 +27,8 @@ if [[ "${CPA_BUNDLED:-}" != 1 ]]; then
 fi
 
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-docker run -d --name "$name" "${mounts[@]}" \
+# the usage key is an env var, never config.yaml (docs/adr/001-usage-bridge-authentication.md)
+docker run -d --name "$name" -e CLIPROXY_USAGE_KEYS=smoke-usage-key "${mounts[@]}" \
   "$image" ./CLIProxyAPI -config /CLIProxyAPI/config.yaml >/dev/null
 
 for _ in $(seq 1 30); do
@@ -36,3 +37,4 @@ for _ in $(seq 1 30); do
 done
 docker logs "$name" 2>&1 | "$root/scripts/check_log.sh" "$expected"
 docker exec -i "$name" bash -s < "$root/scripts/check_models.sh"
+docker exec -i "$name" bash -s < "$root/scripts/check_usage.sh"

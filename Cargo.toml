@@ -1,10 +1,10 @@
 [package]
 name = "cliproxy-usage-telemetry"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Native usage plugin for CLIProxyAPI"
-repository = "https://github.com/jerbao/cliproxy-usage-telemetry"
+repository = "https://github.com/jerbao/CLIProxyAPI-bundle"
 publish = false
 
 [lib]
@@ -14,6 +14,8 @@ crate-type = ["cdylib"]
 panic = "unwind"
 
 [dependencies]
+# sha256 for account ids and the constant-time key compare; already in the lock through rustls
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_norway = "0.9"
