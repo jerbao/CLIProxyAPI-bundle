@@ -2,7 +2,7 @@
 
 GPT-Load plus the `nyra` plugin, built as one image per upstream release.
 
-- `patches/0001-extension-points.patch`: adds `internal/extension` (route modules and a `/v1/models` post-processor) and a blank import of the plugin. Applied with `git apply`; a failure stops the build.
+- `patches/0001-extension-points.patch`: adds `internal/extension` (route modules, a `/v1/models` post-processor and a per-group request-body rewriter) and a blank import of the plugin. Applied with `git apply`; a failure stops the build.
 - `plugin/`: Go package `gpt-load/plugins/nyra`, copied into the GPT-Load tree at build time. `plugin/VERSION` is the plugin version used in the image tag.
 - `Dockerfile`: clones the upstream tag, applies the patch, builds with `CGO_ENABLED=0`, and runs `smoke.sh` in the `smoke` target.
 - Image tag: `<upstream tag>-p<plugin version>`, for example `v2.0.0-rc.69-p0.1.0`.
@@ -22,6 +22,10 @@ All routes sit under `/plugins/nyra/`, need a GPT-Load AccessKey (`Authorization
 | `DELETE /accounts/login/{stage}` | cancel |
 
 `GET /v1/models` (OpenAI and Claude format) gains a `pricing` object per priced model, in USD per token.
+
+## Cache TTL on subscriptions
+
+On Claude subscription groups (`channel_id: claude`, `connection_type: subscription`) the plugin sets `cache_control.ttl` to `1h` on every ephemeral marker of an Anthropic request, after the group's parameter overrides. A 5m write and a 1h write cost the same subscription quota, so the longer TTL only adds reuse. API-key groups keep the TTL the client asked for, because there a 1h write is billed at 2× the input price instead of 1.25×. `GPTLOAD_PLUGIN_NYRA_SUBSCRIPTION_CACHE_TTL=off` turns this off.
 
 ## Local build
 
