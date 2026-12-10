@@ -105,13 +105,14 @@ func encodePricing(prices pricing.Prices) (string, bool) {
 	}
 	if prices.CacheWrite.Set {
 		out.WriteString(`,"input_cache_write":"` + perToken(prices.CacheWrite.NanoUSDPerMillion, 1, 1) + `"`)
-		out.WriteString(`,"input_cache_write_1h":"` + perToken(prices.CacheWrite.NanoUSDPerMillion, 8, 5) + `"`)
 	}
+	// 1h cache writes bill at 2x the input price, so the field exists even when the catalog has no cache_write
+	out.WriteString(`,"input_cache_write_1h":"` + perToken(prices.Input.NanoUSDPerMillion, 2, 1) + `"`)
 	out.WriteString("}")
 	return out.String(), true
 }
 
-// nano USD per million tokens divided by 1e15 gives USD per token; 8/5 is the 1h cache-write multiplier of internal/pricing/quote.go.
+// nano USD per million tokens divided by 1e15 gives USD per token.
 func perToken(nanoPerMillion pricing.NanoUSD, numerator, denominator int64) string {
 	value := new(big.Rat).SetFrac(
 		new(big.Int).Mul(big.NewInt(int64(nanoPerMillion)), big.NewInt(numerator)),

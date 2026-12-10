@@ -51,14 +51,22 @@ func TestEncodePricingConversionAndKeyOrder(t *testing.T) {
 	if !ok || got != want {
 		t.Fatalf("encodePricing = %s, %v; want %s", got, ok, want)
 	}
-	// 1h is derived from CacheWrite only; no explicit 1h price exists in pricing.Prices.
+	// 1h = 2 x prompt, independent of CacheWrite (OpenAI/Gemini have no cache_write).
 	noWrite, _ := encodePricing(pricing.Prices{Input: usd(1_000_000_000), Output: usd(2_000_000_000), CacheRead: usd(1)})
-	if noWrite != `{"prompt":"0.000001","completion":"0.000002","input_cache_read":"0.000000000000001"}` {
+	if noWrite != `{"prompt":"0.000001","completion":"0.000002","input_cache_read":"0.000000000000001","input_cache_write_1h":"0.000002"}` {
 		t.Fatalf("without cache write = %s", noWrite)
 	}
 	zero, _ := encodePricing(pricing.Prices{Input: usd(0), Output: usd(0)})
-	if zero != `{"prompt":"0","completion":"0"}` {
+	if zero != `{"prompt":"0","completion":"0","input_cache_write_1h":"0"}` {
 		t.Fatalf("explicit zero price = %s", zero)
+	}
+}
+
+func TestEncodePricingOpenAIStyleWithoutCacheWriteKeepsOneHour(t *testing.T) {
+	got, ok := encodePricing(pricing.Prices{Input: usd(2_500_000_000), Output: usd(10_000_000_000), CacheRead: usd(1_250_000_000)})
+	want := `{"prompt":"0.0000025","completion":"0.00001","input_cache_read":"0.00000125","input_cache_write_1h":"0.000005"}`
+	if !ok || got != want {
+		t.Fatalf("encodePricing = %s, %v; want %s", got, ok, want)
 	}
 }
 
@@ -98,7 +106,7 @@ func TestPricedModelListAnthropicEnvelopeKeepsPaginationFields(t *testing.T) {
 	deps := pricingDeps(t, pricing.Prices{Input: usd(1_000_000_000), Output: usd(2_000_000_000)})
 	body := []byte(`{"data":[{"id":"ext-priced","type":"model"}],"has_more":false,"first_id":"a","last_id":"b"}`)
 	out := pricedModelList(deps, protocol.Anthropic, body)
-	want := `{"data":[{"id":"ext-priced","type":"model","pricing":{"prompt":"0.000001","completion":"0.000002"}}],"has_more":false,"first_id":"a","last_id":"b"}`
+	want := `{"data":[{"id":"ext-priced","type":"model","pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_write_1h":"0.000002"}}],"has_more":false,"first_id":"a","last_id":"b"}`
 	if string(out) != want {
 		t.Fatalf("out = %s\nwant %s", out, want)
 	}
@@ -142,7 +150,7 @@ func TestPluginModelListUsesDepsFromSetup(t *testing.T) {
 	p := &plugin{}
 	p.Setup(deps)
 	out := p.ModelList(protocol.OpenAICompletions, []byte(`{"data":[{"id":"ext-priced"}]}`))
-	want := `{"data":[{"id":"ext-priced","pricing":{"prompt":"0.000001","completion":"0.000002"}}]}`
+	want := `{"data":[{"id":"ext-priced","pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_write_1h":"0.000002"}}]}`
 	if string(out) != want {
 		t.Fatalf("out = %s", out)
 	}
