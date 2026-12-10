@@ -26,7 +26,7 @@ done
 # the first sweep runs before the host has its auth inventory and is retried 5 s later
 for _ in $(seq 1 30); do
   reply="$(get "$route" "$auth")"
-  body="$(sed '1,/^\r$/d' <<<"$reply")"
+  body="$(sed '1,/^\r*$/d' <<<"$reply")"
   grep -q '"providers":{"' <<<"$body" && break
   sleep 1
 done

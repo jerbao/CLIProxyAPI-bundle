@@ -10,6 +10,8 @@ CLIProxyAPI hands every model call to its usage plugins as a `UsageRecord`: late
 
 Built and tested against CLIProxyAPI **v8.1.17** (`eceasy/cli-proxy-api:v8.1.17`, Debian 12, glibc 2.36). The release workflow rebuilds and re-tests the pair for each new upstream tag and publishes `ghcr.io/jerbao/cliproxy-bundle:<tag>-p<plugin version>` (the proxy with the plugin already in `/CLIProxyAPI/plugins/linux/amd64/`). The library needs glibc 2.34 or newer.
 
+For macOS (amd64, arm64) and Windows (amd64, arm64), each GitHub release `<tag>-p<plugin version>` carries `cliproxy-usage-telemetry-v<version>-<os>-<arch>.tar.gz`, built on that OS and loaded into the upstream `CLIProxyAPI_<version>_<os>_<arch>` release binary before it is published. Extract it next to the proxy binary; it lands in `plugins/<os>/<arch>/`.
+
 ## Build
 
 Requires Rust 1.85+ (edition 2024).

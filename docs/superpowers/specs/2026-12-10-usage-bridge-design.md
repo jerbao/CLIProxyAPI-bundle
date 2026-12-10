@@ -192,7 +192,7 @@ Nothing in sections 1-5 depends on Kubernetes. Per platform, the bridge needs a 
 
 - `proxy_usage.url` is the proxy origin as Hermes sees it (`http://127.0.0.1:8317` when both run on one machine).
 - `MANAGEMENT_PASSWORD` is a Kubernetes deploy choice (section 7), not part of the bridge. The Docker deploy publishes 8317 on every interface (`deploy/docker-compose.yml:7`), so setting it there would open management to the LAN; the Docker and binary deploys keep management off unless the owner sets it on purpose.
-- Today the bundle builds and ships only `linux/amd64` (README, `Dockerfile`). Building the `.dylib` and `.dll` is plain `cargo build --release --target <triple>` on that OS; on Windows x86-64 it needs NASM or `AWS_LC_SYS_PREBUILT_NASM=1`. Release artifacts for macOS and Windows are a follow-up, recorded in `.nyra/PENDENCIAS.md`; this design does not block on them.
+- The image ships `linux/amd64`; the release workflow builds the `.dylib` and `.dll` natively for darwin and windows amd64/arm64, loads each into the upstream release binary of that OS, and attaches them to the GitHub release `<tag>-p<plugin version>` (CONTRIBUTING.md, Release workflow). On Windows x86-64 `aws-lc-sys` uses its prebuilt NASM (`prebuilt-nasm` in `Cargo.toml`).
 
 ## Error handling
 
