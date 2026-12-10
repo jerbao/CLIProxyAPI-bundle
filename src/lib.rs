@@ -249,12 +249,10 @@ fn trigger_sweep(family: Option<&'static str>) -> refresh::Begin {
                     match (family, rows) {
                         (None, rows) => *snapshot = quota::sweep_snapshot(rows, &now_iso()),
                         // a family sweep refreshes its own accounts only, over a snapshot the last full sweep filled
-                        (Some(family), Ok(rows)) if snapshot.get("status").is_none() => {
-                            let accounts: Vec<Value> =
-                                rows.into_iter().map(|(_, row)| row).collect();
-                            snapshot["providers"][family] = json!({"accounts": accounts});
+                        (Some(family), Ok(rows)) => {
+                            quota::apply_family(&mut snapshot, family, rows);
                         }
-                        (Some(_), _) => {}
+                        (Some(_), Err(_)) => {}
                     }
                 }
                 finish_sweep();

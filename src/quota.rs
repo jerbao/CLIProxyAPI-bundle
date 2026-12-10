@@ -443,6 +443,16 @@ pub fn sweep_snapshot(rows: Result<Vec<(String, Value)>, String>, fetched_at: &s
     json!({"schema": 1, "fetched_at": fetched_at, "providers": providers})
 }
 
+/// Replaces one family's accounts in a snapshot; false, changing nothing, when the last full sweep failed.
+pub fn apply_family(snapshot: &mut Value, family: &str, rows: Vec<(String, Value)>) -> bool {
+    if snapshot.get("status").is_some() {
+        return false;
+    }
+    let accounts: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    snapshot["providers"][family] = json!({"accounts": accounts});
+    true
+}
+
 /// Reads a `*_refresh_seconds` key from the lifecycle request; `fallback` when absent, at least 60.
 fn interval(payload: &[u8], key: &str, fallback: u64) -> Result<u64, String> {
     if payload.is_empty() {
