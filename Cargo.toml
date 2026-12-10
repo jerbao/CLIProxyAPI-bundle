@@ -1,10 +1,10 @@
 [package]
 name = "cliproxy-usage-telemetry"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Native usage plugin for CLIProxyAPI"
-repository = "https://github.com/jerbao/cliproxy-usage-telemetry"
+repository = "https://github.com/jerbao/CLIProxyAPI-bundle"
 publish = false
 
 [lib]

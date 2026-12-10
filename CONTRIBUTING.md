@@ -64,7 +64,7 @@ These belong to a later phase. Do not design or implement them here without an e
 cargo fmt --check
 cargo clippy --release -- -D warnings
 make build
-python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.2.0.so
+python3 scripts/abi_check.py bin/cliproxy-usage-telemetry-v0.3.0.so
 scripts/smoke.sh
 ```
 
