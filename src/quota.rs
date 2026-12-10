@@ -1,6 +1,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 pub const DEFAULT_REFRESH_SECONDS: u64 = 300;
 // gemini and antigravity send no quota header, so their accounts are read on their own, faster loop
@@ -262,6 +264,12 @@ pub fn normalize(provider: &str, payload: &Value) -> Vec<Window> {
             let mut groups = vec![(String::new(), payload.get("rate_limit"), "account")];
             for extra in items(payload.get("additional_rate_limits")) {
                 let name = label_of(&[extra.get("limit_name")], "Model");
+                if let Some(feature) = extra.get("metered_feature").and_then(Value::as_str) {
+                    CODEX_LIMITS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(limit_id(feature), name.clone());
+                }
                 groups.push((format!("{name} · "), extra.get("rate_limit"), "model"));
             }
             for (prefix, group, scope) in groups {
@@ -490,6 +498,14 @@ pub fn gemini_refresh_seconds(payload: &[u8]) -> Result<u64, String> {
 
 // ---- live windows from the upstream response headers of one usage record ----
 
+/// metered_feature -> limit_name of the Codex additional limits the sweep has seen; headers name a limit only by id.
+static CODEX_LIMITS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// The id rule of codex-rs `normalize_limit_id`: `codex-bengalfox` and `codex_bengalfox` are the same limit.
+fn limit_id(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
+}
+
 fn header<'a>(headers: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -546,28 +562,74 @@ fn claude_windows(h: &Map<String, Value>) -> Vec<Window> {
     out
 }
 
-/// Windows read from Codex `x-codex-primary-*` / `x-codex-secondary-*` headers.
-// shortcut: additional limits (x-codex-<name>-*) stay with the sweep; read them if Hermes shows model windows live
+/// Windows read from Codex `x-codex-*` headers. The unnamed `x-codex-primary/secondary-*` group is the limit the
+/// request was charged to (`x-codex-active-limit`); `x-codex-<ns>-*` is the limit whose metered_feature is `codex_<ns>`.
 fn codex_windows(h: &Map<String, Value>) -> Vec<Window> {
-    let mut out = vec![];
-    for which in ["primary", "secondary"] {
-        let Some(used) = number(h, &format!("x-codex-{which}-used-percent"))
-            .filter(|v| (0.0..=100.0).contains(v))
-        else {
+    let mut namespaces = BTreeSet::new();
+    for key in h.keys().map(|k| k.to_ascii_lowercase()) {
+        let Some(rest) = key.strip_prefix("x-codex-") else {
             continue;
         };
-        let minutes = number(h, &format!("x-codex-{which}-window-minutes"));
-        let resets_at = epoch(h, &format!("x-codex-{which}-reset-at"));
-        // a bare 0 with nothing else is how an absent limit reads
-        if used == 0.0 && minutes.is_none() && resets_at.is_none() {
-            continue;
+        for which in ["primary", "secondary"] {
+            let tail = format!("{which}-used-percent");
+            if rest == tail {
+                namespaces.insert(String::new());
+            } else if let Some(ns) = rest.strip_suffix(&format!("-{tail}")) {
+                namespaces.insert(ns.to_owned());
+            }
         }
-        out.push(Window {
-            label: hours_label(minutes.map(|m| m * 60.0)),
-            used_percent: used,
-            resets_at,
-            scope: "account".to_owned(),
-        });
+    }
+    let names = CODEX_LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    let named = |id: &str| names.get(id).map(|n| (format!("{n} · "), "model"));
+    let mut out = vec![];
+    // the generic group goes first, so a namespace reporting the same limit and window replaces it
+    for ns in &namespaces {
+        let prefix = if ns.is_empty() {
+            "x-codex-".to_owned()
+        } else {
+            format!("x-codex-{ns}-")
+        };
+        let owner = if ns.is_empty() {
+            match header(h, "x-codex-active-limit").map(limit_id).as_deref() {
+                Some("premium" | "codex") => Some((String::new(), "account")),
+                // without the active limit this group may be a copy of a namespaced one, so it is dropped
+                None | Some("") if namespaces.len() > 1 => None,
+                None | Some("") => Some((String::new(), "account")),
+                Some(other) => named(other),
+            }
+        } else {
+            // the websocket path names its namespaces after limit_name, so only a name the sweep knows labels them
+            named(&limit_id(&format!("codex-{ns}"))).or_else(|| {
+                let name = header(h, &format!("{prefix}limit-name"))?;
+                names
+                    .values()
+                    .any(|n| n == name)
+                    .then(|| (format!("{name} · "), "model"))
+            })
+        };
+        let Some((label, scope)) = owner else {
+            continue;
+        };
+        for which in ["primary", "secondary"] {
+            let Some(used) = number(h, &format!("{prefix}{which}-used-percent"))
+                .filter(|v| (0.0..=100.0).contains(v))
+            else {
+                continue;
+            };
+            let minutes =
+                number(h, &format!("{prefix}{which}-window-minutes")).filter(|m| *m > 0.0);
+            let resets_at = epoch(h, &format!("{prefix}{which}-reset-at"));
+            // a bare 0 with nothing else is how an absent limit reads
+            if used == 0.0 && minutes.is_none() && resets_at.is_none() {
+                continue;
+            }
+            out.push(Window {
+                label: format!("{label}{}", hours_label(minutes.map(|m| m * 60.0))),
+                used_percent: used,
+                resets_at,
+                scope: scope.to_owned(),
+            });
+        }
     }
     out
 }
