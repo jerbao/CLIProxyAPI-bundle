@@ -127,6 +127,12 @@ pub fn sweep_family(
     probes(host, agent, Some(family))
 }
 
+/// Whether the sweep loop retries soon: a failed sweep, or a full sweep that found no account, since the host
+/// lists no auth file until it has loaded them; a family with no account is normal.
+pub fn retry(full: bool, rows: &Result<Vec<(String, Value)>, String>) -> bool {
+    rows.as_ref().map_or(true, |rows| full && rows.is_empty())
+}
+
 fn probes(
     host: HostCall,
     agent: &ureq::Agent,
@@ -166,6 +172,19 @@ mod tests {
         assert!(sweep(&host, &agent()).is_err());
         let bad = |_: &str, _: &Value| Ok(json!({"files": "x"}));
         assert!(sweep(&bad, &agent()).is_err());
+    }
+
+    #[test]
+    fn empty_full_sweep_is_retried_like_a_failure() {
+        let empty = |_: &str, _: &Value| Ok(json!({"files": []}));
+        let rows = sweep(&empty, &agent());
+        assert!(retry(true, &rows));
+        assert!(!retry(false, &sweep_family(&empty, &agent(), "gemini")));
+        assert!(retry(false, &Err(String::new())));
+        assert!(!retry(true, &Ok(vec![("claude".to_owned(), json!({}))])));
+        // still published, so a proxy with no account shows the three empty families
+        let snapshot = crate::quota::sweep_snapshot(rows, "t");
+        assert!(snapshot["providers"]["claude"]["accounts"].is_array());
     }
 
     #[test]

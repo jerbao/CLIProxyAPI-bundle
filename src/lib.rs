@@ -248,7 +248,8 @@ fn trigger_sweep(family: Option<&'static str>, scheduled: bool) -> refresh::Begi
                     rows
                 })
                 .unwrap_or_else(|_| Err(String::new()));
-                FAILED[usize::from(family.is_some())].store(rows.is_err(), Ordering::Relaxed);
+                FAILED[usize::from(family.is_some())]
+                    .store(sweep::retry(family.is_none(), &rows), Ordering::Relaxed);
                 {
                     let mut snapshot = SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
                     match (family, rows) {
