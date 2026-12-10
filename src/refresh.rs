@@ -40,6 +40,15 @@ impl Gate {
         Begin::Start
     }
 
+    /// A scheduled sweep ignores a recent end, which may belong to the other loop's family.
+    pub fn begin_scheduled(&mut self) -> Begin {
+        if self.running {
+            return Begin::Join;
+        }
+        self.running = true;
+        Begin::Start
+    }
+
     pub fn finish(&mut self, now: Duration) {
         self.running = false;
         self.finished = Some(now);

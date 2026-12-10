@@ -79,8 +79,8 @@ static HOST: AtomicPtr<CliproxyHostApi> = AtomicPtr::new(ptr::null_mut());
 static KEYS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static QUOTA_SECONDS: AtomicU64 = AtomicU64::new(quota::DEFAULT_REFRESH_SECONDS);
 static GEMINI_SECONDS: AtomicU64 = AtomicU64::new(quota::DEFAULT_GEMINI_REFRESH_SECONDS);
-// whether the last sweep that ran failed, so its loop retries sooner
-static FAILED: AtomicBool = AtomicBool::new(false);
+// whether the last full ([0]) and family ([1]) sweep failed, so its loop retries sooner
+static FAILED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static QUOTA_LOOP: Once = Once::new();
 // snapshot and counters have separate locks and are never held together
 static SNAPSHOT: LazyLock<RwLock<Value>> =
@@ -222,12 +222,15 @@ fn host_warn(message: &str) {
     }
 }
 
-/// Starts a sweep unless one runs or one just ended; the sweep itself runs on its own thread.
-fn trigger_sweep(family: Option<&'static str>) -> refresh::Begin {
-    let begin = GATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .begin(clock());
+/// Starts a sweep unless one runs or, for a manual request, one just ended; the sweep itself runs on its own thread.
+fn trigger_sweep(family: Option<&'static str>, scheduled: bool) -> refresh::Begin {
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let begin = if scheduled {
+        gate.begin_scheduled()
+    } else {
+        gate.begin(clock())
+    };
+    drop(gate);
     if begin == refresh::Begin::Start {
         let spawned = thread::Builder::new()
             .name("cliproxy-quota-sweep".to_owned())
@@ -245,7 +248,7 @@ fn trigger_sweep(family: Option<&'static str>) -> refresh::Begin {
                     rows
                 })
                 .unwrap_or_else(|_| Err(String::new()));
-                FAILED.store(rows.is_err(), Ordering::Relaxed);
+                FAILED[usize::from(family.is_some())].store(rows.is_err(), Ordering::Relaxed);
                 {
                     let mut snapshot = SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
                     match (family, rows) {
@@ -290,10 +293,13 @@ fn sweep_loop(seconds: &'static AtomicU64, family: Option<&'static str>) {
     let mut retry = Duration::from_secs(5);
     loop {
         let started = Instant::now();
-        trigger_sweep(family);
+        // the other loop's sweep covers other accounts, so wait it out and run ours
+        while trigger_sweep(family, true) == refresh::Begin::Join {
+            wait_sweep(None);
+        }
         wait_sweep(None);
         let every = Duration::from_secs(seconds.load(Ordering::Relaxed));
-        let failed = FAILED.load(Ordering::Relaxed);
+        let failed = FAILED[usize::from(family.is_some())].load(Ordering::Relaxed);
         let wait = if failed { retry.min(every) } else { every };
         retry = if failed {
             (retry * 2).min(every)
@@ -342,7 +348,7 @@ fn serve(payload: &[u8]) -> String {
     let path = request["Path"].as_str().unwrap_or("");
     // shortcut: a refresh that lands on a running gemini sweep joins it, so claude and codex rows can be quota_refresh_seconds old; wait for that sweep and then run a full one if Hermes complains
     if path.ends_with("/usage/refresh") {
-        if trigger_sweep(None) != refresh::Begin::Fresh {
+        if trigger_sweep(None, false) != refresh::Begin::Fresh {
             wait_sweep(Some(MANUAL_WAIT));
         }
     } else if !path.ends_with("/usage") {
