@@ -87,10 +87,14 @@ fn probe(
     Ok(normalize(kind, &payload))
 }
 
-fn row(host: HostCall, agent: &ureq::Agent, entry: &Value) -> Option<(String, Value)> {
-    let provider = [text(entry, "provider"), text(entry, "type")]
+fn provider_of(entry: &Value) -> Option<&str> {
+    [text(entry, "provider"), text(entry, "type")]
         .into_iter()
-        .find(|p| !p.is_empty())?;
+        .find(|p| !p.is_empty())
+}
+
+fn row(host: HostCall, agent: &ureq::Agent, entry: &Value) -> Option<(String, Value)> {
+    let provider = provider_of(entry)?;
     let family = family_of(provider)?;
     let index = text(entry, "auth_index");
     if index.is_empty() {
@@ -111,6 +115,23 @@ fn row(host: HostCall, agent: &ureq::Agent, entry: &Value) -> Option<(String, Va
 
 /// Every account is probed on its own thread, each capped by the agent's timeout, so a sweep lasts about one probe.
 pub fn sweep(host: HostCall, agent: &ureq::Agent) -> Result<Vec<(String, Value)>, String> {
+    probes(host, agent, None)
+}
+
+/// The same sweep for one family, for the loop that reads it on its own interval.
+pub fn sweep_family(
+    host: HostCall,
+    agent: &ureq::Agent,
+    family: &str,
+) -> Result<Vec<(String, Value)>, String> {
+    probes(host, agent, Some(family))
+}
+
+fn probes(
+    host: HostCall,
+    agent: &ureq::Agent,
+    only: Option<&str>,
+) -> Result<Vec<(String, Value)>, String> {
     let inventory = host("host.auth.list", &json!({}))?;
     let entries = inventory
         .get("files")
@@ -119,6 +140,9 @@ pub fn sweep(host: HostCall, agent: &ureq::Agent) -> Result<Vec<(String, Value)>
     Ok(thread::scope(|scope| {
         let probes: Vec<_> = entries
             .iter()
+            .filter(|entry| {
+                only.is_none_or(|wanted| provider_of(entry).and_then(family_of) == Some(wanted))
+            })
             .map(|entry| scope.spawn(move || row(host, agent, entry)))
             .collect();
         probes

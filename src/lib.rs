@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::catch_unwind;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,7 @@ const ABI_VERSION: u32 = 1;
 const REGISTRATION: &str = concat!(
     r#"{"ok":true,"result":{"schema_version":1,"metadata":{"Name":"cliproxy-usage-telemetry","Version":""#,
     env!("CARGO_PKG_VERSION"),
-    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[{"Name":"pricing","Type":"object","Default":null,"EnumValues":null,"Description":"Map of model id to OpenRouter-style USD-per-token price strings (prompt, completion, input_cache_read, input_cache_write, input_cache_write_1h), added as `pricing` to matching /v1/models entries. Overrides the price source per model."},{"Name":"pricing_source_url","Type":"string","Default":"https://models.dev/api.json","EnumValues":null,"Description":"models.dev api.json to read anthropic and openai list prices from (https:// or file://)."},{"Name":"pricing_refresh_hours","Type":"integer","Default":24,"EnumValues":null,"Description":"Hours between price downloads."},{"Name":"quota_refresh_seconds","Type":"integer","Default":300,"EnumValues":null,"Description":"Seconds between quota sweeps of every account (minimum 60). Accounts in use are also updated from each response's rate-limit headers."}]},"capabilities":{"usage_plugin":true,"response_interceptor":true,"management_api":true}}}"#
+    r#"","Author":"jerbao","GitHubRepository":"https://github.com/jerbao/cliproxy-usage-telemetry","Logo":"","ConfigFields":[{"Name":"pricing","Type":"object","Default":null,"EnumValues":null,"Description":"Map of model id to OpenRouter-style USD-per-token price strings (prompt, completion, input_cache_read, input_cache_write, input_cache_write_1h), added as `pricing` to matching /v1/models entries. Overrides the price source per model."},{"Name":"pricing_source_url","Type":"string","Default":"https://models.dev/api.json","EnumValues":null,"Description":"models.dev api.json to read anthropic and openai list prices from (https:// or file://)."},{"Name":"pricing_refresh_hours","Type":"integer","Default":24,"EnumValues":null,"Description":"Hours between price downloads."},{"Name":"quota_refresh_seconds","Type":"integer","Default":300,"EnumValues":null,"Description":"Seconds between quota sweeps of every account (minimum 60). Accounts in use are also updated from each response's rate-limit headers."},{"Name":"gemini_quota_refresh_seconds","Type":"integer","Default":60,"EnumValues":null,"Description":"Seconds between quota sweeps of gemini and antigravity accounts (minimum 60), which send no rate-limit headers."}]},"capabilities":{"usage_plugin":true,"response_interceptor":true,"management_api":true}}}"#
 );
 const ACK: &str = r#"{"ok":true,"result":{}}"#;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,6 +76,9 @@ static REFRESHER: Once = Once::new();
 static HOST: AtomicPtr<CliproxyHostApi> = AtomicPtr::new(ptr::null_mut());
 static KEYS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static QUOTA_SECONDS: AtomicU64 = AtomicU64::new(quota::DEFAULT_REFRESH_SECONDS);
+static GEMINI_SECONDS: AtomicU64 = AtomicU64::new(quota::DEFAULT_GEMINI_REFRESH_SECONDS);
+// whether the last sweep that ran failed, so its loop retries sooner
+static FAILED: AtomicBool = AtomicBool::new(false);
 static QUOTA_LOOP: Once = Once::new();
 // snapshot and counters have separate locks and are never held together
 static SNAPSHOT: LazyLock<RwLock<Value>> =
@@ -218,7 +221,7 @@ fn host_warn(message: &str) {
 }
 
 /// Starts a sweep unless one runs or one just ended; the sweep itself runs on its own thread.
-fn trigger_sweep() -> refresh::Begin {
+fn trigger_sweep(family: Option<&'static str>) -> refresh::Begin {
     let begin = GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,17 +229,34 @@ fn trigger_sweep() -> refresh::Begin {
     if begin == refresh::Begin::Start {
         let spawned = thread::Builder::new()
             .name("cliproxy-quota-sweep".to_owned())
-            .spawn(|| {
-                let snapshot = catch_unwind(|| {
-                    let rows = sweep::sweep(&host_call, &agent(PROBE_TIMEOUT, true));
+            .spawn(move || {
+                let rows = catch_unwind(|| {
+                    let agent = agent(PROBE_TIMEOUT, true);
+                    let rows = match family {
+                        Some(family) => sweep::sweep_family(&host_call, &agent, family),
+                        None => sweep::sweep(&host_call, &agent),
+                    };
                     if let Err(e) = &rows {
                         // inventory errors come from the host and name no credential
                         host_warn(&format!("quota sweep failed: {e}"));
                     }
-                    quota::sweep_snapshot(rows, &now_iso())
+                    rows
                 })
-                .unwrap_or_else(|_| quota::sweep_snapshot(Err(String::new()), &now_iso()));
-                *SNAPSHOT.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                .unwrap_or_else(|_| Err(String::new()));
+                FAILED.store(rows.is_err(), Ordering::Relaxed);
+                {
+                    let mut snapshot = SNAPSHOT.write().unwrap_or_else(|e| e.into_inner());
+                    match (family, rows) {
+                        (None, rows) => *snapshot = quota::sweep_snapshot(rows, &now_iso()),
+                        // a family sweep refreshes its own accounts only, over a snapshot the last full sweep filled
+                        (Some(family), Ok(rows)) if snapshot.get("status").is_none() => {
+                            let accounts: Vec<Value> =
+                                rows.into_iter().map(|(_, row)| row).collect();
+                            snapshot["providers"][family] = json!({"accounts": accounts});
+                        }
+                        (Some(_), _) => {}
+                    }
+                }
                 finish_sweep();
             });
         if spawned.is_err() {
@@ -263,24 +283,20 @@ fn wait_sweep(limit: Option<Duration>) {
     }
 }
 
-/// A sweep every `quota_refresh_seconds`, measured from the start of the previous one; a long sweep is followed
+/// A sweep every `seconds`, measured from the start of the previous one; a long sweep is followed
 /// by the next one right after it ends, never overlapping it. A failed sweep (the host has no auth inventory yet
 /// right after start) is retried after 5 s, doubling up to the interval.
-fn quota_loop() {
+fn sweep_loop(seconds: &'static AtomicU64, family: Option<&'static str>) {
     let mut retry = Duration::from_secs(5);
     loop {
         let started = Instant::now();
-        trigger_sweep();
+        trigger_sweep(family);
         wait_sweep(None);
-        let every = Duration::from_secs(QUOTA_SECONDS.load(Ordering::Relaxed));
-        let failed = SNAPSHOT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get("status")
-            .is_some();
+        let every = Duration::from_secs(seconds.load(Ordering::Relaxed));
+        let failed = FAILED.load(Ordering::Relaxed);
         let wait = if failed { retry.min(every) } else { every };
         retry = if failed {
-            retry * 2
+            (retry * 2).min(every)
         } else {
             Duration::from_secs(5)
         };
@@ -325,7 +341,7 @@ fn serve(payload: &[u8]) -> String {
     }
     let path = request["Path"].as_str().unwrap_or("");
     if path.ends_with("/usage/refresh") {
-        if trigger_sweep() != refresh::Begin::Fresh {
+        if trigger_sweep(None) != refresh::Begin::Fresh {
             wait_sweep(Some(MANUAL_WAIT));
         }
     } else if !path.ends_with("/usage") {
@@ -337,8 +353,10 @@ fn serve(payload: &[u8]) -> String {
 fn lifecycle(payload: &[u8]) -> Result<(), String> {
     let config = pricing::config_from_lifecycle(payload)?;
     let seconds = quota::refresh_seconds(payload)?;
+    let gemini_seconds = quota::gemini_refresh_seconds(payload)?;
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
     QUOTA_SECONDS.store(seconds, Ordering::Relaxed);
+    GEMINI_SECONDS.store(gemini_seconds, Ordering::Relaxed);
     let keys = usage_key::parse_keys(std::env::var(usage_key::ENV).ok().as_deref());
     let enabled = !keys.is_empty();
     *KEYS.write().unwrap_or_else(|e| e.into_inner()) = keys;
@@ -352,11 +370,15 @@ fn lifecycle(payload: &[u8]) -> Result<(), String> {
     });
     if enabled {
         QUOTA_LOOP.call_once(|| {
-            let _ = thread::Builder::new()
-                .name("cliproxy-quota".to_owned())
-                .spawn(|| {
-                    let _ = catch_unwind(quota_loop);
+            // gemini and antigravity send no quota header, so their accounts are read on their own interval
+            for (name, seconds, family) in [
+                ("cliproxy-quota", &QUOTA_SECONDS, None),
+                ("cliproxy-quota-gemini", &GEMINI_SECONDS, Some("gemini")),
+            ] {
+                let _ = thread::Builder::new().name(name.to_owned()).spawn(move || {
+                    let _ = catch_unwind(|| sweep_loop(seconds, family));
                 });
+            }
         });
     }
     Ok(())

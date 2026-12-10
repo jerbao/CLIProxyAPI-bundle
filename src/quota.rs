@@ -3,6 +3,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 
 pub const DEFAULT_REFRESH_SECONDS: u64 = 300;
+// gemini and antigravity send no quota header, so their accounts are read on their own, faster loop
+pub const DEFAULT_GEMINI_REFRESH_SECONDS: u64 = 60;
 pub const MIN_REFRESH_SECONDS: u64 = 60;
 const FAMILIES: [&str; 3] = ["claude", "codex", "gemini"];
 
@@ -441,24 +443,38 @@ pub fn sweep_snapshot(rows: Result<Vec<(String, Value)>, String>, fetched_at: &s
     json!({"schema": 1, "fetched_at": fetched_at, "providers": providers})
 }
 
-/// Reads `quota_refresh_seconds` from the lifecycle request; default 300, at least 60.
-pub fn refresh_seconds(payload: &[u8]) -> Result<u64, String> {
+/// Reads a `*_refresh_seconds` key from the lifecycle request; `fallback` when absent, at least 60.
+fn interval(payload: &[u8], key: &str, fallback: u64) -> Result<u64, String> {
     if payload.is_empty() {
-        return Ok(DEFAULT_REFRESH_SECONDS);
+        return Ok(fallback);
     }
     let request: Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
     let Some(encoded) = request.get("config_yaml").and_then(Value::as_str) else {
-        return Ok(DEFAULT_REFRESH_SECONDS);
+        return Ok(fallback);
     };
     let yaml = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
     let raw: Value = serde_norway::from_slice(&yaml).map_err(|e| e.to_string())?;
-    match raw.get("quota_refresh_seconds") {
-        None | Some(Value::Null) => Ok(DEFAULT_REFRESH_SECONDS),
+    match raw.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
         Some(v) => v
             .as_u64()
             .map(|s| s.max(MIN_REFRESH_SECONDS))
-            .ok_or_else(|| "quota_refresh_seconds must be a non-negative integer".to_owned()),
+            .ok_or_else(|| format!("{key} must be a non-negative integer")),
     }
+}
+
+/// Reads `quota_refresh_seconds` from the lifecycle request; default 300, at least 60.
+pub fn refresh_seconds(payload: &[u8]) -> Result<u64, String> {
+    interval(payload, "quota_refresh_seconds", DEFAULT_REFRESH_SECONDS)
+}
+
+/// Reads `gemini_quota_refresh_seconds` from the lifecycle request; default 60, at least 60.
+pub fn gemini_refresh_seconds(payload: &[u8]) -> Result<u64, String> {
+    interval(
+        payload,
+        "gemini_quota_refresh_seconds",
+        DEFAULT_GEMINI_REFRESH_SECONDS,
+    )
 }
 
 // ---- live windows from the upstream response headers of one usage record ----
