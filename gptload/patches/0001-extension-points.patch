@@ -1,0 +1,224 @@
+diff --git a/internal/container/container.go b/internal/container/container.go
+index 4e3d582d..15431b69 100644
+--- a/internal/container/container.go
++++ b/internal/container/container.go
+@@ -20,6 +20,7 @@ import (
+ 	"gpt-load/internal/execution"
+ 	bifrostexecutor "gpt-load/internal/execution/bifrost"
+ 	cpaexecutor "gpt-load/internal/execution/cpa"
++	"gpt-load/internal/extension"
+ 	"gpt-load/internal/gateway"
+ 	"gpt-load/internal/health"
+ 	"gpt-load/internal/httplifecycle"
+@@ -273,6 +274,7 @@ func BuildContainer(configure ...func(*dig.Container) error) (*dig.Container, er
+ 	) *gateway.Handler {
+ 		handler.ConfigureCodexLive(adapter, cfg.CodexLive)
+ 		handler.ConfigureRequestBodyLimit(memory)
++		handler.ConfigureModelListHook(extension.ModelList)
+ 		return handler
+ 	}); err != nil {
+ 		return nil, err
+@@ -375,13 +377,23 @@ func newHTTPRegistry(
+ 	gatewayHandler *gateway.Handler,
+ 	controlServer *control.Server,
+ 	webUIServer *webui.Server,
++	service *control.Service,
++	manager *state.Manager,
++	prices gateway.PriceTableProvider,
+ ) (*httproute.Registry, error) {
+-	return httproute.NewRegistry(
++	modules := []httproute.Module{
+ 		app.HTTPModule(),
+ 		controlServer.HTTPModule(),
+ 		gatewayHandler.HTTPModule(),
+-		webUIServer.HTTPModule(),
+-	)
++	}
++	modules = append(modules, extension.Modules(extension.Deps{
++		Service:     service,
++		Manager:     manager,
++		Prices:      prices,
++		Module:      gatewayHandler.PluginModule,
++		AccessKeyID: gateway.AccessKeyID,
++	})...)
++	return httproute.NewRegistry(append(modules, webUIServer.HTTPModule())...)
+ }
+ 
+ type priceRuntimeProvider struct {
+diff --git a/internal/extension/extension.go b/internal/extension/extension.go
+new file mode 100644
+index 00000000..88a3f57a
+--- /dev/null
++++ b/internal/extension/extension.go
+@@ -0,0 +1,85 @@
++// Package extension is the compile-time hook for out-of-tree plugins.
++package extension
++
++import (
++	"sync"
++
++	"github.com/gin-gonic/gin"
++	"github.com/sirupsen/logrus"
++
++	"gpt-load/internal/control"
++	"gpt-load/internal/platform/httproute"
++	"gpt-load/internal/pricing"
++	"gpt-load/internal/protocol"
++	"gpt-load/internal/state"
++)
++
++type PriceProvider interface {
++	Load() *pricing.Table
++}
++
++type Deps struct {
++	Service     *control.Service
++	Manager     *state.Manager
++	Prices      PriceProvider
++	Module      func(name string, namespace string, routes []httproute.Route) httproute.Module
++	AccessKeyID func(*gin.Context) (uint, bool)
++}
++
++type Plugin interface {
++	Name() string
++	Setup(Deps) []httproute.Module
++	ModelList(value protocol.Protocol, body []byte) []byte
++}
++
++var (
++	mu      sync.RWMutex
++	plugins []Plugin
++)
++
++func Register(plugin Plugin) {
++	mu.Lock()
++	defer mu.Unlock()
++	plugins = append(plugins, plugin)
++}
++
++func registered() []Plugin {
++	mu.RLock()
++	defer mu.RUnlock()
++	return append([]Plugin(nil), plugins...)
++}
++
++func Modules(deps Deps) (modules []httproute.Module) {
++	for _, plugin := range registered() {
++		modules = append(modules, setup(plugin, deps)...)
++	}
++	return modules
++}
++
++func setup(plugin Plugin, deps Deps) (modules []httproute.Module) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			logrus.WithField("plugin", plugin.Name()).Errorf("plugin setup panicked: %v", recovered)
++			modules = nil
++		}
++	}()
++	return plugin.Setup(deps)
++}
++
++// ModelList returns the body unchanged when a plugin panics.
++func ModelList(value protocol.Protocol, body []byte) []byte {
++	for _, plugin := range registered() {
++		body = modelList(plugin, value, body)
++	}
++	return body
++}
++
++func modelList(plugin Plugin, value protocol.Protocol, body []byte) (result []byte) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			logrus.WithField("plugin", plugin.Name()).Errorf("plugin model list panicked: %v", recovered)
++			result = body
++		}
++	}()
++	return plugin.ModelList(value, body)
++}
+diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go
+index 929df206..d2a07317 100644
+--- a/internal/gateway/handler.go
++++ b/internal/gateway/handler.go
+@@ -117,6 +117,7 @@ type Handler struct {
+ 	now                 func() time.Time
+ 	writeTimeout        time.Duration
+ 	modelListLimit      int64
++	modelListHook       func(protocol.Protocol, []byte) []byte
+ 	requestBodyLimit    int64
+ 	logger              *logrus.Logger
+ 	authFailureEvents   *utils.RateLimitedEventCounter
+diff --git a/internal/gateway/http_routes.go b/internal/gateway/http_routes.go
+index 9d43d41a..4af791c6 100644
+--- a/internal/gateway/http_routes.go
++++ b/internal/gateway/http_routes.go
+@@ -7,9 +7,46 @@ import (
+ 	"github.com/gin-gonic/gin"
+ 
+ 	"gpt-load/internal/platform/httproute"
++	"gpt-load/internal/protocol"
+ 	"gpt-load/internal/state"
+ )
+ 
++// PluginModule mounts plugin routes behind the data-plane AccessKey authentication.
++func (handler *Handler) PluginModule(name string, namespace string, routes []httproute.Route) httproute.Module {
++	prepare := handler.prepareDataPlaneRequest(dataPlaneEndpoint{resolve: staticRoute("", endpointForward)})
++	for index := range routes {
++		routes[index].Prepare = gin.HandlersChain{prepare}
++	}
++	module := httproute.Module{
++		Name:              name,
++		Owner:             httproute.OwnerData,
++		Auth:              httproute.AuthAccessKey,
++		NamespacePrefixes: []string{namespace},
++		Authenticate:      handler.authenticateDataPlaneRequest,
++		Routes:            routes,
++		NotFound:          handler.dataPlaneRouteNotFound,
++		MethodNotAllowed:  handler.dataPlaneMethodNotAllowed,
++	}
++	if handler != nil && handler.lifecycle != nil {
++		module.BeforeAuth = gin.HandlersChain{handler.bindDataPlaneRequest}
++	}
++	return module
++}
++
++// AccessKeyID returns the authenticated AccessKey id of a data-plane request.
++func AccessKeyID(ginContext *gin.Context) (uint, bool) {
++	requestContext, ok := dataPlaneRequestContextFrom(ginContext)
++	if !ok || !requestContext.authenticated {
++		return 0, false
++	}
++	return requestContext.accessKey.ID, true
++}
++
++// ConfigureModelListHook installs a post-processor for generated model lists.
++func (handler *Handler) ConfigureModelListHook(hook func(protocol.Protocol, []byte) []byte) {
++	handler.modelListHook = hook
++}
++
+ const dataPlaneRequestContextKey = "gpt-load.data-plane.request-context"
+ 
+ type dataPlaneRequestContext struct {
+diff --git a/internal/gateway/models.go b/internal/gateway/models.go
+index 294df072..957f6146 100644
+--- a/internal/gateway/models.go
++++ b/internal/gateway/models.go
+@@ -203,6 +203,9 @@ func (handler *Handler) writeVisibleModelList(
+ 		_ = handler.writeReason(ginContext, reasonModelListTooLarge)
+ 		return
+ 	}
++	if !codexRequest && handler.modelListHook != nil {
++		body = handler.modelListHook(value, body)
++	}
+ 	headers := http.Header{
+ 		"Content-Length": {strconv.Itoa(len(body))},
+ 		"Content-Type":   {"application/json; charset=utf-8"},
+diff --git a/plugins_nyra.go b/plugins_nyra.go
+new file mode 100644
+index 00000000..867c1966
+--- /dev/null
++++ b/plugins_nyra.go
+@@ -0,0 +1,3 @@
++package main
++
++import _ "gpt-load/plugins/nyra"
