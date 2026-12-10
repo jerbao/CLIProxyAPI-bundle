@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod price_refresh_tests;
 mod pricing;
+#[cfg(test)]
+mod usage_bridge_tests;
+#[cfg(test)]
+mod usage_live_tests;
 
 const ABI_VERSION: u32 = 1;
 
