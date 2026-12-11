@@ -67,11 +67,11 @@ func TestBuildAccountLabel(t *testing.T) {
 		{"", "", "Codex " + id[:6]},
 	}
 	for _, c := range cases {
-		if got := buildAccount("codex", 1, item(c.name, c.email)).Label; got != c.want {
+		if got := buildAccount("codex", 1, item(c.name, c.email), false).Label; got != c.want {
 			t.Fatalf("label(%q,%q) = %q, want %q", c.name, c.email, got, c.want)
 		}
 	}
-	if got := buildAccount("gemini", 1, item("", "")).Label; got != "Gemini "+accountID("gemini", 1, 7)[:6] {
+	if got := buildAccount("gemini", 1, item("", ""), false).Label; got != "Gemini "+accountID("gemini", 1, 7)[:6] {
 		t.Fatalf("gemini label = %q", got)
 	}
 }
@@ -120,7 +120,7 @@ func TestBuildAccountState(t *testing.T) {
 		{"auth outcome unknown keeps unavailable", auth(item("n", ""), state.CredentialAuthStateOutcomeUnknown, "x"), "unavailable", "no observation yet", "", true, 0},
 	}
 	for _, c := range cases {
-		got := buildAccount("claude", 1, c.item)
+		got := buildAccount("claude", 1, c.item, false)
 		if got.State != c.state || got.Reason != c.reason || got.ResetsAt != c.resetsAt || got.Enabled != c.enabled || len(got.Windows) != c.wantWindow {
 			t.Fatalf("%s: state=%q reason=%q resets=%q enabled=%v windows=%d; want %q %q %q %v %d",
 				c.name, got.State, got.Reason, got.ResetsAt, got.Enabled, len(got.Windows), c.state, c.reason, c.resetsAt, c.enabled, c.wantWindow)
@@ -133,7 +133,7 @@ func TestBuildAccountDoesNotInventZeros(t *testing.T) {
 		control.ObservationQuotaWindow{Label: "no data", Scope: "account"},
 		control.ObservationQuotaWindow{Label: "real zero", Scope: "model", Utilization: fp(0)},
 		control.ObservationQuotaWindow{Label: "half", Scope: "account", Utilization: fp(0.5), ResetAtMS: ip(1_700_000_000_000)},
-	))
+	), false)
 	if got.State != "ready" {
 		t.Fatalf("state = %s", got.State)
 	}
@@ -142,7 +142,7 @@ func TestBuildAccountDoesNotInventZeros(t *testing.T) {
 	if string(raw) != want {
 		t.Fatalf("windows = %s\nwant %s", raw, want)
 	}
-	if empty := buildAccount("claude", 1, item("n", "")); empty.Windows == nil {
+	if empty := buildAccount("claude", 1, item("n", ""), false); empty.Windows == nil {
 		t.Fatal("windows must be [] not null")
 	}
 }
@@ -154,8 +154,8 @@ func TestUsageBodyAlwaysHasThreeFamiliesAndHidesFamilyField(t *testing.T) {
 		t.Fatalf("empty body = %s", raw)
 	}
 	body := usageBody([]account{
-		buildAccount("gemini", 2, item("g", "")),
-		buildAccount("claude", 1, item("c", "")),
+		buildAccount("gemini", 2, item("g", ""), false),
+		buildAccount("claude", 1, item("c", ""), false),
 	}, at)
 	var parsed struct {
 		Providers map[string]struct {

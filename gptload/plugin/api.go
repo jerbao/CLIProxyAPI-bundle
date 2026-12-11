@@ -46,6 +46,7 @@ type account struct {
 	Name     string   `json:"name"`
 	Email    string   `json:"email"`
 	Enabled  bool     `json:"enabled"`
+	Draining bool     `json:"draining,omitempty"`
 	State    string   `json:"state"`
 	Reason   string   `json:"reason"`
 	ResetsAt string   `json:"resets_at,omitempty"`
@@ -61,6 +62,7 @@ type api struct {
 	mu     sync.Mutex
 	last   gin.H
 	logins logins
+	drain  *drainSet
 }
 
 func accountID(family string, groupID, credentialID uint) string {
@@ -75,7 +77,7 @@ func formatMS(ms *int64) string {
 	return time.UnixMilli(*ms).UTC().Format(time.RFC3339)
 }
 
-func buildAccount(family string, groupID uint, item control.CredentialItemResponse) account {
+func buildAccount(family string, groupID uint, item control.CredentialItemResponse, draining bool) account {
 	id := accountID(family, groupID, item.CredentialID)
 	result := account{
 		ID:           id,
@@ -126,8 +128,13 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 			result.Reason = observation.LastErrorCode
 		}
 	}
+	if draining {
+		result.Draining = true
+		result.State = "draining"
+	}
 	if !result.Enabled {
 		result.State = "disabled"
+		result.Draining = false
 	} else if item.AuthState == string(state.CredentialAuthStateReauthorizationRequired) {
 		result.State = "reauth_required"
 		result.Reason = item.AuthErrorCode
@@ -159,7 +166,7 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 				return nil, err
 			}
 			for _, item := range response.Items {
-				accounts = append(accounts, buildAccount(family, groupID, item))
+				accounts = append(accounts, buildAccount(family, groupID, item, a.drain.has(item.CredentialID)))
 			}
 			if page >= response.Pagination.TotalPages {
 				break
@@ -254,14 +261,16 @@ func (a *api) accounts(c *gin.Context) {
 type updateRequest struct {
 	Name    *string `json:"name"`
 	Enabled *bool   `json:"enabled"`
+	// Draining keeps the credential enabled but off new chats until its affinity expires.
+	Draining *bool `json:"draining"`
 }
 
 func (a *api) updateAccount(c *gin.Context) {
 	var request updateRequest
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil || (request.Name == nil && request.Enabled == nil) || decoder.More() {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "body must be {\"name\"?: string, \"enabled\"?: bool}"})
+	if err := decoder.Decode(&request); err != nil || (request.Name == nil && request.Enabled == nil && request.Draining == nil) || (request.Enabled != nil && request.Draining != nil) || decoder.More() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must be {\"name\"?: string, \"enabled\"?: bool} or {\"name\"?: string, \"draining\"?: bool}"})
 		return
 	}
 	accounts, err := a.list(c.Request.Context())
@@ -289,8 +298,24 @@ func (a *api) updateAccount(c *gin.Context) {
 			update.Status.Value = state.CredentialStatusDisabled
 		}
 	}
-	if _, err := a.deps.Service.UpdateGroupCredential(c.Request.Context(), target.groupID, target.credentialID, update); err != nil {
-		writeError(c, err)
+	if request.Draining != nil && *request.Draining && !target.Enabled {
+		c.JSON(http.StatusConflict, gin.H{"error": "account is disabled"})
+		return
+	}
+	if update.Name.Set || update.Status.Set {
+		if _, err := a.deps.Service.UpdateGroupCredential(c.Request.Context(), target.groupID, target.credentialID, update); err != nil {
+			writeError(c, err)
+			return
+		}
+	}
+	var drainErr error
+	if request.Draining != nil && *request.Draining {
+		drainErr = a.drain.set(target.credentialID, target.groupID, time.Now())
+	} else if request.Draining != nil || request.Enabled != nil {
+		drainErr = a.drain.clear(target.credentialID)
+	}
+	if drainErr != nil {
+		writeError(c, drainErr)
 		return
 	}
 	refreshed, err := a.list(c.Request.Context())

@@ -15,7 +15,7 @@ All routes sit under `/plugins/nyra/`, need a GPT-Load AccessKey (`Authorization
 | --- | --- |
 | `GET /usage`, `GET /usage/refresh` | schema 1 quota body, families `claude`, `codex`, `gemini` |
 | `GET /accounts` | account list |
-| `PATCH /accounts/{id}` | `{"name"?, "enabled"?}`, returns the account |
+| `PATCH /accounts/{id}` | `{"name"?, "enabled"?, "draining"?}`, returns the account |
 | `POST /accounts/login` | `{"family":"claude, codex or gemini","group_id"?}`, starts OAuth, returns `stage_id` and `authorization_url` |
 | `POST /accounts/login/{stage}/callback` | `{"callback_url"}`, the URL the browser landed on; `status` becomes `connected` |
 | `POST /accounts/login/{stage}/poll` | device flow poll |
@@ -26,6 +26,10 @@ All routes sit under `/plugins/nyra/`, need a GPT-Load AccessKey (`Authorization
 ## Cache TTL on subscriptions
 
 On Claude subscription groups (`channel_id: claude`, `connection_type: subscription`) the plugin sets `cache_control.ttl` to `1h` on every ephemeral marker of an Anthropic request, after the group's parameter overrides. A 5m write and a 1h write cost the same subscription quota, so the longer TTL only adds reuse. API-key groups keep the TTL the client asked for, because there a 1h write is billed at 2× the input price instead of 1.25×. `GPTLOAD_PLUGIN_NYRA_SUBSCRIPTION_CACHE_TTL=off` turns this off.
+
+## Draining accounts
+
+`PATCH /accounts/{id}` with `{"draining": true}` puts a credential in the `draining` state: it stays enabled and keeps serving requests whose affinity already resolved to it, but it takes no new chats. `{"enabled": true}` clears the draining state, `{"enabled": false}` clears it and disables the credential at once. A draining credential is disabled automatically once it has been idle for longer than the affinity TTL.
 
 ## Local build
 
