@@ -79,7 +79,7 @@ func TestSetupEmptyAccessKeyListRegistersNoRoute(t *testing.T) {
 	}
 }
 
-func TestSetupRegistersFourRoutesUnderNamespace(t *testing.T) {
+func TestSetupRegistersEightRoutesUnderNamespace(t *testing.T) {
 	_, modules := setup(t, "1")
 	if len(modules) != 1 || modules[0].Name != "nyra" {
 		t.Fatalf("modules = %v", modules)
@@ -89,10 +89,14 @@ func TestSetupRegistersFourRoutesUnderNamespace(t *testing.T) {
 		got[strings.Join(route.Methods, ",")+" "+route.Path] = route.Name
 	}
 	want := map[string]string{
-		"GET /plugins/nyra/usage":          "nyra.usage",
-		"GET /plugins/nyra/usage/refresh":  "nyra.usage.refresh",
-		"GET /plugins/nyra/accounts":       "nyra.accounts",
-		"PATCH /plugins/nyra/accounts/:id": "nyra.accounts.update",
+		"GET /plugins/nyra/usage":                           "nyra.usage",
+		"GET /plugins/nyra/usage/refresh":                   "nyra.usage.refresh",
+		"GET /plugins/nyra/accounts":                        "nyra.accounts",
+		"PATCH /plugins/nyra/accounts/:id":                  "nyra.accounts.update",
+		"POST /plugins/nyra/accounts/login":                 "nyra.login.start",
+		"POST /plugins/nyra/accounts/login/:stage/callback": "nyra.login.callback",
+		"POST /plugins/nyra/accounts/login/:stage/poll":     "nyra.login.poll",
+		"DELETE /plugins/nyra/accounts/login/:stage":        "nyra.login.cancel",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("routes = %v", got)
