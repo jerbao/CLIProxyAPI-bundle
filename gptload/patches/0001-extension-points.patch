@@ -1,5 +1,5 @@
 diff --git a/internal/container/container.go b/internal/container/container.go
-index 4e3d582d..be2e4625 100644
+index 4e3d582..be2e462 100644
 --- a/internal/container/container.go
 +++ b/internal/container/container.go
 @@ -20,6 +20,7 @@ import (
@@ -49,7 +49,7 @@ index 4e3d582d..be2e4625 100644
  type priceRuntimeProvider struct {
 diff --git a/internal/extension/extension.go b/internal/extension/extension.go
 new file mode 100644
-index 00000000..df6b4182
+index 0000000..df6b418
 --- /dev/null
 +++ b/internal/extension/extension.go
 @@ -0,0 +1,162 @@
@@ -215,8 +215,87 @@ index 00000000..df6b4182
 +	}()
 +	return rewriter.RewriteRequestBody(value, group, body)
 +}
+diff --git a/internal/gateway/draining_test.go b/internal/gateway/draining_test.go
+new file mode 100644
+index 0000000..29e0f9a
+--- /dev/null
++++ b/internal/gateway/draining_test.go
+@@ -0,0 +1,73 @@
++package gateway
++
++import (
++	"sync"
++	"testing"
++
++	"gpt-load/internal/extension"
++	"gpt-load/internal/platform/httproute"
++	"gpt-load/internal/protocol"
++)
++
++type fakeDrainer struct {
++	mu       sync.Mutex
++	draining map[uint]bool
++	hits     []uint
++}
++
++func (*fakeDrainer) Name() string                                      { return "fake-drainer" }
++func (*fakeDrainer) Setup(extension.Deps) []httproute.Module           { return nil }
++func (*fakeDrainer) ModelList(_ protocol.Protocol, body []byte) []byte { return body }
++func (f *fakeDrainer) Draining(id uint) bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.draining[id]
++}
++func (f *fakeDrainer) NoteAffinityHit(id uint) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.hits = append(f.hits, id)
++}
++func (f *fakeDrainer) setDraining(id uint, on bool) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.draining[id] = on
++}
++
++const drainingBody = `{"model":"gpt-4o","messages":[{"role":"user","content":"stable conversation"}]}`
++
++func newDrainingEngine(t *testing.T, results int) (*scriptedForwarder, *fakeDrainer, func(string)) {
++	t.Helper()
++	forwarder := &scriptedForwarder{results: successfulAffinityResults(results)}
++	handler, _, _ := newHandlerForTest(t, forwarder, "sk-one", "sk-two")
++	handler.ConfigureDrainingHook(extension.FilterDraining)
++	drainer := &fakeDrainer{draining: map[uint]bool{}}
++	extension.Register(drainer)
++	t.Cleanup(func() { drainer.setDraining(1, false); drainer.setDraining(2, false) })
++	engine := newAffinityTestEngine(t, handler)
++	return forwarder, drainer, func(body string) { serveAffinityRequest(t, engine, body) }
++}
++
++func TestDrainingCredentialWithoutAffinityIsNotChosen(t *testing.T) {
++	forwarder, drainer, serve := newDrainingEngine(t, 3)
++	drainer.setDraining(1, true)
++	serve(drainingBody)
++	serve(`{"model":"gpt-4o","messages":[{"role":"user","content":"another conversation"}]}`)
++	serve(`{"model":"gpt-4o","messages":[{"role":"user","content":"yet another"}]}`)
++	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-two", "sk-two", "sk-two"})
++	if len(drainer.hits) != 0 {
++		t.Fatalf("hits = %v, want none", drainer.hits)
++	}
++}
++
++func TestDrainingCredentialWithAffinityIsStillChosen(t *testing.T) {
++	forwarder, drainer, serve := newDrainingEngine(t, 3)
++	serve(drainingBody)
++	drainer.setDraining(1, true)
++	serve(drainingBody)
++	serve(drainingBody)
++	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-one", "sk-one", "sk-one"})
++	if len(drainer.hits) != 2 || drainer.hits[0] != 1 {
++		t.Fatalf("hits = %v, want two hits on credential 1", drainer.hits)
++	}
++}
 diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go
-index 929df206..fe2b3a51 100644
+index 929df20..fe2b3a5 100644
 --- a/internal/gateway/handler.go
 +++ b/internal/gateway/handler.go
 @@ -117,6 +117,9 @@ type Handler struct {
@@ -250,7 +329,7 @@ index 929df206..fe2b3a51 100644
  			cachedPrepared = &prepared
  			return prepared
 diff --git a/internal/gateway/http_routes.go b/internal/gateway/http_routes.go
-index 9d43d41a..ebd88986 100644
+index 9d43d41..ebd8898 100644
 --- a/internal/gateway/http_routes.go
 +++ b/internal/gateway/http_routes.go
 @@ -7,9 +7,63 @@ import (
@@ -318,7 +397,7 @@ index 9d43d41a..ebd88986 100644
  
  type dataPlaneRequestContext struct {
 diff --git a/internal/gateway/models.go b/internal/gateway/models.go
-index 294df072..957f6146 100644
+index 294df07..957f614 100644
 --- a/internal/gateway/models.go
 +++ b/internal/gateway/models.go
 @@ -203,6 +203,9 @@ func (handler *Handler) writeVisibleModelList(
@@ -332,7 +411,7 @@ index 294df072..957f6146 100644
  		"Content-Length": {strconv.Itoa(len(body))},
  		"Content-Type":   {"application/json; charset=utf-8"},
 diff --git a/internal/gateway/websocket_turn.go b/internal/gateway/websocket_turn.go
-index f411ba7a..dbca4a89 100644
+index f411ba7..dbca4a8 100644
 --- a/internal/gateway/websocket_turn.go
 +++ b/internal/gateway/websocket_turn.go
 @@ -322,6 +322,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
@@ -345,7 +424,7 @@ index f411ba7a..dbca4a89 100644
  	redactionCipher, err := h.encryption.NewRedactionCipher(key.ID)
 diff --git a/plugins_nyra.go b/plugins_nyra.go
 new file mode 100644
-index 00000000..867c1966
+index 0000000..867c196
 --- /dev/null
 +++ b/plugins_nyra.go
 @@ -0,0 +1,3 @@
