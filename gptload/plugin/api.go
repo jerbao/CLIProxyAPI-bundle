@@ -57,6 +57,16 @@ type account struct {
 	subscription bool
 }
 
+// hasOtherServing reports whether target's group keeps an enabled, non-draining account for new chats.
+func hasOtherServing(accounts []account, target *account) bool {
+	for _, other := range accounts {
+		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && !other.Draining {
+			return true
+		}
+	}
+	return false
+}
+
 type api struct {
 	deps   extension.Deps
 	mu     sync.Mutex
@@ -300,6 +310,10 @@ func (a *api) updateAccount(c *gin.Context) {
 	}
 	if request.Draining != nil && *request.Draining && !target.Enabled {
 		c.JSON(http.StatusConflict, gin.H{"error": "account is disabled"})
+		return
+	}
+	if request.Draining != nil && *request.Draining && !hasOtherServing(accounts, target) {
+		c.JSON(http.StatusConflict, gin.H{"error": "last serving account in its group"})
 		return
 	}
 	if update.Name.Set || update.Status.Set {
