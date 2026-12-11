@@ -85,6 +85,12 @@ func TestBuildAccountState(t *testing.T) {
 	disabled.ConfiguredStatus = "disabled"
 	unavailableErr := item("n", "")
 	unavailableErr.Observation = &control.CredentialObservationResponse{LastErrorCode: "auth_failed"}
+	auth := func(it control.CredentialItemResponse, st state.CredentialAuthState, code string) control.CredentialItemResponse {
+		it.AuthState, it.AuthErrorCode = string(st), code
+		return it
+	}
+	reauth := state.CredentialAuthStateReauthorizationRequired
+	limitedWin := account("account", fp(1), ip(t0))
 	cases := []struct {
 		name       string
 		item       control.CredentialItemResponse
@@ -103,6 +109,15 @@ func TestBuildAccountState(t *testing.T) {
 		{"non-account scope at 1 does not limit", withWindows(item("n", ""), account("model", fp(1.5), ip(t0))), "ready", "", "", true, 1},
 		{"latest reset among limited windows", withWindows(item("n", ""), account("account", fp(1), ip(t1)), account("account", fp(2), ip(t0))), "limited", "", time.UnixMilli(t1).UTC().Format(time.RFC3339), true, 2},
 		{"limited window without reset", withWindows(item("n", ""), account("account", fp(1), nil)), "limited", "", "", true, 1},
+		{"reauth required without observation", auth(item("n", ""), reauth, "refresh_rejected"), "reauth_required", "refresh_rejected", "", true, 0},
+		{"reauth required keeps windows", auth(withWindows(item("n", ""), account("account", fp(0.5), ip(t0))), reauth, "refresh_rejected"), "reauth_required", "refresh_rejected", "", true, 1},
+		{"reauth required over limited keeps resets_at", auth(withWindows(item("n", ""), limitedWin), reauth, "refresh_rejected"), "reauth_required", "refresh_rejected", time.UnixMilli(t0).UTC().Format(time.RFC3339), true, 1},
+		{"reauth required overrides observation error code", auth(unavailableErr, reauth, "refresh_rejected"), "reauth_required", "refresh_rejected", "", true, 0},
+		{"reauth required with empty error code clears reason", auth(unavailableErr, reauth, ""), "reauth_required", "", "", true, 0},
+		{"disabled beats reauth required", auth(disabled, reauth, "refresh_rejected"), "disabled", "", time.UnixMilli(t0).UTC().Format(time.RFC3339), false, 1},
+		{"auth ready keeps limited", auth(withWindows(item("n", ""), limitedWin), state.CredentialAuthStateReady, ""), "limited", "", time.UnixMilli(t0).UTC().Format(time.RFC3339), true, 1},
+		{"auth refreshing keeps ready", auth(withWindows(item("n", "")), state.CredentialAuthStateRefreshing, "x"), "ready", "", "", true, 0},
+		{"auth outcome unknown keeps unavailable", auth(item("n", ""), state.CredentialAuthStateOutcomeUnknown, "x"), "unavailable", "no observation yet", "", true, 0},
 	}
 	for _, c := range cases {
 		got := buildAccount("claude", 1, c.item)

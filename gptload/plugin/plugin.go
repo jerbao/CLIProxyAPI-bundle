@@ -62,6 +62,10 @@ func (p *plugin) Setup(deps extension.Deps) []httproute.Module {
 		{Name: "nyra.usage.refresh", Methods: []string{http.MethodGet}, Path: namespace + "/usage/refresh", Handlers: guard(api.usageRefresh)},
 		{Name: "nyra.accounts", Methods: []string{http.MethodGet}, Path: namespace + "/accounts", Handlers: guard(api.accounts)},
 		{Name: "nyra.accounts.update", Methods: []string{http.MethodPatch}, Path: namespace + "/accounts/:id", Handlers: guard(api.updateAccount)},
+		{Name: "nyra.login.start", Methods: []string{http.MethodPost}, Path: namespace + "/accounts/login", Handlers: guard(api.loginStart)},
+		{Name: "nyra.login.callback", Methods: []string{http.MethodPost}, Path: namespace + "/accounts/login/:stage/callback", Handlers: guard(api.loginCallback)},
+		{Name: "nyra.login.poll", Methods: []string{http.MethodPost}, Path: namespace + "/accounts/login/:stage/poll", Handlers: guard(api.loginPoll)},
+		{Name: "nyra.login.cancel", Methods: []string{http.MethodDelete}, Path: namespace + "/accounts/login/:stage", Handlers: guard(api.loginCancel)},
 	}
 	return []httproute.Module{deps.Module("nyra", namespace, routes)}
 }

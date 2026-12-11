@@ -16,6 +16,10 @@ All routes sit under `/plugins/nyra/`, need a GPT-Load AccessKey (`Authorization
 | `GET /usage`, `GET /usage/refresh` | schema 1 quota body, families `claude`, `codex`, `gemini` |
 | `GET /accounts` | account list |
 | `PATCH /accounts/{id}` | `{"name"?, "enabled"?}`, returns the account |
+| `POST /accounts/login` | `{"family":"claude, codex or gemini","group_id"?}`, starts OAuth, returns `stage_id` and `authorization_url` |
+| `POST /accounts/login/{stage}/callback` | `{"callback_url"}`, the URL the browser landed on; `status` becomes `connected` |
+| `POST /accounts/login/{stage}/poll` | device flow poll |
+| `DELETE /accounts/login/{stage}` | cancel |
 
 `GET /v1/models` (OpenAI and Claude format) gains a `pricing` object per priced model, in USD per token.
 

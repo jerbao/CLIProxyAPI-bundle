@@ -57,9 +57,10 @@ type account struct {
 }
 
 type api struct {
-	deps extension.Deps
-	mu   sync.Mutex
-	last gin.H
+	deps   extension.Deps
+	mu     sync.Mutex
+	last   gin.H
+	logins logins
 }
 
 func accountID(family string, groupID, credentialID uint) string {
@@ -127,6 +128,9 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 	}
 	if !result.Enabled {
 		result.State = "disabled"
+	} else if item.AuthState == string(state.CredentialAuthStateReauthorizationRequired) {
+		result.State = "reauth_required"
+		result.Reason = item.AuthErrorCode
 	}
 	return result
 }
