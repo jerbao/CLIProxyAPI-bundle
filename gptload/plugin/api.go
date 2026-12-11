@@ -60,7 +60,7 @@ type account struct {
 // hasOtherServing reports whether target's group keeps an enabled, non-draining account for new chats.
 func hasOtherServing(accounts []account, target *account) bool {
 	for _, other := range accounts {
-		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && !other.Draining {
+		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && !other.Draining && other.State != "reauth_required" {
 			return true
 		}
 	}
@@ -68,11 +68,13 @@ func hasOtherServing(accounts []account, target *account) bool {
 }
 
 type api struct {
-	deps   extension.Deps
-	mu     sync.Mutex
-	last   gin.H
-	logins logins
-	drain  *drainSet
+	deps extension.Deps
+	mu   sync.Mutex
+	// patchMu serialises account PATCHes so two drains cannot both pass the last-serving check.
+	patchMu sync.Mutex
+	last    gin.H
+	logins  logins
+	drain   *drainSet
 }
 
 func accountID(family string, groupID, credentialID uint) string {
@@ -283,6 +285,8 @@ func (a *api) updateAccount(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "body must be {\"name\"?: string, \"enabled\"?: bool} or {\"name\"?: string, \"draining\"?: bool}"})
 		return
 	}
+	a.patchMu.Lock()
+	defer a.patchMu.Unlock()
 	accounts, err := a.list(c.Request.Context())
 	if err != nil {
 		writeError(c, err)
