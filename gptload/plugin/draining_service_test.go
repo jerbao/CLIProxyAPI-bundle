@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"gpt-load/internal/accessquota"
 	"gpt-load/internal/catalog"
@@ -19,6 +21,7 @@ import (
 	"gpt-load/internal/extension"
 	"gpt-load/internal/health"
 	"gpt-load/internal/state"
+	"gpt-load/internal/storage/models"
 	"gpt-load/internal/subscription"
 	subscriptionproviders "gpt-load/internal/subscription/providers"
 	subscriptionruntime "gpt-load/internal/subscription/runtime"
@@ -28,12 +31,14 @@ import (
 
 // patchFixture is a real control.Service over sqlite with one codex subscription credential.
 type patchFixture struct {
-	api     *api
-	engine  *gin.Engine
-	id      string
-	account uint
-	group   uint
-	others  []account
+	api      *api
+	engine   *gin.Engine
+	id       string
+	account  uint
+	group    uint
+	others   []account
+	db       *gorm.DB
+	registry *state.CredentialRegistry
 }
 
 // newPatchFixture builds one group with two credentials; the target is the first, the other keeps serving.
@@ -93,7 +98,7 @@ func newPatchFixtureGroups(t *testing.T, sizes ...int) *patchFixture {
 	if err != nil || len(accounts) != total {
 		t.Fatalf("accounts=%v err=%v", accounts, err)
 	}
-	f := &patchFixture{api: a, group: firstGroup}
+	f := &patchFixture{api: a, group: firstGroup, db: db, registry: registry}
 	for _, acc := range accounts {
 		if f.id == "" && acc.groupID == firstGroup {
 			f.id, f.account = acc.ID, acc.credentialID
@@ -206,5 +211,65 @@ func TestPatchDrainingRefusedWithoutAnotherServingAccount(t *testing.T) {
 				t.Fatalf("PATCH draining:true -> %d, drain.has=%v, want %d", code, f.api.drain.has(f.account), c.want)
 			}
 		})
+	}
+}
+
+func TestPatchDrainingRefusedWhenOtherAccountNeedsReauth(t *testing.T) {
+	f := newPatchFixture(t)
+	other := f.others[0]
+	if err := f.db.Model(&models.Credential{}).Where("id = ?", other.credentialID).
+		Update("auth_state", models.CredentialAuthStateReauthorizationRequired).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.registry.SetCredentialAuthState(other.credentialID, state.CredentialAuthStateReauthorizationRequired)
+	accounts, err := f.api.list(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, acc := range accounts {
+		if acc.ID == other.ID && acc.State != "reauth_required" {
+			t.Fatalf("fixture: other state = %q, want reauth_required", acc.State)
+		}
+	}
+	if code, _ := f.patch(t, `{"draining":true}`); code != http.StatusConflict || f.api.drain.has(f.account) {
+		t.Fatalf("draining beside a reauth_required account -> %d, drain.has=%v, want 409", code, f.api.drain.has(f.account))
+	}
+}
+
+func TestConcurrentDrainPatchesOfLastTwoAccountsAdmitExactlyOne(t *testing.T) {
+	f := newPatchFixture(t)
+	ids := []string{f.id, f.others[0].ID}
+	// The check-then-set window is narrow: one fixture is hammered, since without patchMu both PATCHes win within a few rounds.
+	for round := 0; round < 300; round++ {
+		codes := make([]int, 2)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range ids {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				codes[i], _ = f.patchID(t, ids[i], `{"draining":true}`)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		ok, conflict := 0, 0
+		for _, c := range codes {
+			switch c {
+			case http.StatusOK:
+				ok++
+			case http.StatusConflict:
+				conflict++
+			}
+		}
+		if ok != 1 || conflict != 1 || len(f.api.drain.entries) != 1 {
+			t.Fatalf("round %d: codes=%v entries=%d, want one 200 and one 409", round, codes, len(f.api.drain.entries))
+		}
+		for _, id := range ids {
+			if code, _ := f.patchID(t, id, `{"draining":false}`); code != http.StatusOK {
+				t.Fatalf("round %d: reset %s -> %d", round, id, code)
+			}
+		}
 	}
 }
