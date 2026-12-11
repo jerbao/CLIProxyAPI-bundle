@@ -24,8 +24,9 @@ const (
 func init() { extension.Register(&plugin{}) }
 
 type plugin struct {
-	mu   sync.RWMutex
-	deps extension.Deps
+	mu    sync.RWMutex
+	deps  extension.Deps
+	drain drainSet
 }
 
 func (*plugin) Name() string { return "nyra" }
@@ -46,7 +47,9 @@ func (p *plugin) Setup(deps extension.Deps) []httproute.Module {
 		logrus.Warnf("nyra plugin: %s is empty, routes are not registered", accessKeyIDsEnv)
 		return nil
 	}
-	api := &api{deps: deps}
+	p.drain.load(dataPath())
+	api := &api{deps: deps, drain: &p.drain}
+	go api.runSweeper()
 	guard := func(handle gin.HandlerFunc) gin.HandlersChain {
 		return gin.HandlersChain{func(c *gin.Context) {
 			id, ok := deps.AccessKeyID(c)
