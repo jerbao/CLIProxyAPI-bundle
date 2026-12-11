@@ -101,14 +101,27 @@ func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID,
 		}
 	}
 	d.mu.Unlock()
+	// A hit, re-drain or cancel that lands while unlocked changes the entry; skip it then.
+	unchanged := func(id uint, entry drainEntry) bool {
+		cur, ok := d.entries[id]
+		return ok && cur == entry
+	}
 	for id, entry := range expired {
+		d.mu.Lock()
+		still := unchanged(id, entry)
+		d.mu.Unlock()
+		if !still {
+			continue
+		}
 		if err := disable(entry.GroupID, id); err != nil {
 			logrus.Warnf("nyra plugin: disable drained credential %d: %v", id, err)
 			continue
 		}
 		d.mu.Lock()
-		delete(d.entries, id)
-		d.dirty = true
+		if unchanged(id, entry) {
+			delete(d.entries, id)
+			d.dirty = true
+		}
 		d.mu.Unlock()
 	}
 	d.mu.Lock()
@@ -174,7 +187,11 @@ func (a *api) sweepDraining(now time.Time) {
 func (a *api) runSweeper() {
 	for range time.Tick(sweepInterval) {
 		func() {
-			defer func() { _ = recover() }()
+			defer func() {
+				if r := recover(); r != nil {
+					logrus.Errorf("nyra plugin: draining sweep panicked: %v", r)
+				}
+			}()
 			a.sweepDraining(time.Now())
 		}()
 	}

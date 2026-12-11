@@ -295,7 +295,7 @@ index 0000000..29e0f9a
 +	}
 +}
 diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go
-index 929df20..fe2b3a5 100644
+index 929df20..03b7c69 100644
 --- a/internal/gateway/handler.go
 +++ b/internal/gateway/handler.go
 @@ -117,6 +117,9 @@ type Handler struct {
@@ -308,7 +308,13 @@ index 929df20..fe2b3a5 100644
  	requestBodyLimit    int64
  	logger              *logrus.Logger
  	authFailureEvents   *utils.RateLimitedEventCounter
-@@ -740,6 +743,7 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
+@@ -735,11 +738,13 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
+ 				IdentityGeneration: binding.IdentityGeneration,
+ 			},
+ 		}
++		handler.noteBoundHit(binding.CredentialID)
+ 	} else {
+ 		requestAffinity = handler.resolveRequestAffinity(
  			snapshot, accessKey.ID, selectedRoute.Protocol, metadata.AffinityPrefix, allowedCredentialRefs, metadata.PromptCacheKey,
  		)
  		query.PreferredCredentialID = requestAffinity.preferredCredentialID
@@ -316,7 +322,7 @@ index 929df20..fe2b3a5 100644
  	}
  	iterator := scheduler.New(snapshot, handler.registry, query)
  	handler.executeAttempts(
-@@ -1018,6 +1022,11 @@ func (handler *Handler) executeAttempts(
+@@ -1018,6 +1023,11 @@ func (handler *Handler) executeAttempts(
  			cachedPrepared = &prepared
  			return prepared
  		}
@@ -329,10 +335,10 @@ index 929df20..fe2b3a5 100644
  			cachedPrepared = &prepared
  			return prepared
 diff --git a/internal/gateway/http_routes.go b/internal/gateway/http_routes.go
-index 9d43d41..ebd8898 100644
+index 9d43d41..1060228 100644
 --- a/internal/gateway/http_routes.go
 +++ b/internal/gateway/http_routes.go
-@@ -7,9 +7,63 @@ import (
+@@ -7,9 +7,70 @@ import (
  	"github.com/gin-gonic/gin"
  
  	"gpt-load/internal/platform/httproute"
@@ -393,6 +399,13 @@ index 9d43d41..ebd8898 100644
 +	}
 +}
 +
++// noteBoundHit keeps a draining credential alive while a response binding still pins a chat to it.
++func (handler *Handler) noteBoundHit(credentialID uint) {
++	if handler.drainingHook != nil {
++		handler.drainingHook(map[uint]struct{}{credentialID: {}}, map[uint]state.CredentialRef{}, credentialID)
++	}
++}
++
  const dataPlaneRequestContextKey = "gpt-load.data-plane.request-context"
  
  type dataPlaneRequestContext struct {
@@ -411,14 +424,16 @@ index 294df07..957f614 100644
  		"Content-Length": {strconv.Itoa(len(body))},
  		"Content-Type":   {"application/json; charset=utf-8"},
 diff --git a/internal/gateway/websocket_turn.go b/internal/gateway/websocket_turn.go
-index f411ba7..dbca4a8 100644
+index f411ba7..82632a5 100644
 --- a/internal/gateway/websocket_turn.go
 +++ b/internal/gateway/websocket_turn.go
-@@ -322,6 +322,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
+@@ -322,6 +322,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
  	lineageSession := h.invalidLineageKey(key.ID, protocol.OpenAIResponses, original.metadata)
  	if requiredRef == nil {
  		query.PreferredCredentialID = affinity.preferredCredentialID
 +		h.filterDraining(query)
++	} else {
++		h.noteBoundHit(requiredRef.ID)
  	}
  	iterator := scheduler.New(snapshot, h.registry, query)
  	redactionCipher, err := h.encryption.NewRedactionCipher(key.ID)
