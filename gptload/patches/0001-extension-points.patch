@@ -217,16 +217,23 @@ index 0000000..df6b418
 +}
 diff --git a/internal/gateway/draining_test.go b/internal/gateway/draining_test.go
 new file mode 100644
-index 0000000..29e0f9a
+index 0000000..ba24a51
 --- /dev/null
 +++ b/internal/gateway/draining_test.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,163 @@
 +package gateway
 +
 +import (
++	"bytes"
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
 +	"sync"
 +	"testing"
 +
++	"gpt-load/internal/channel"
++	"gpt-load/internal/execution"
 +	"gpt-load/internal/extension"
 +	"gpt-load/internal/platform/httproute"
 +	"gpt-load/internal/protocol"
@@ -256,17 +263,28 @@ index 0000000..29e0f9a
 +	defer f.mu.Unlock()
 +	f.draining[id] = on
 +}
++func (f *fakeDrainer) hitList() []uint {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return append([]uint(nil), f.hits...)
++}
 +
 +const drainingBody = `{"model":"gpt-4o","messages":[{"role":"user","content":"stable conversation"}]}`
++
++func registerDrainer(t *testing.T) *fakeDrainer {
++	t.Helper()
++	drainer := &fakeDrainer{draining: map[uint]bool{}}
++	extension.Register(drainer)
++	t.Cleanup(func() { drainer.setDraining(1, false); drainer.setDraining(2, false) })
++	return drainer
++}
 +
 +func newDrainingEngine(t *testing.T, results int) (*scriptedForwarder, *fakeDrainer, func(string)) {
 +	t.Helper()
 +	forwarder := &scriptedForwarder{results: successfulAffinityResults(results)}
 +	handler, _, _ := newHandlerForTest(t, forwarder, "sk-one", "sk-two")
 +	handler.ConfigureDrainingHook(extension.FilterDraining)
-+	drainer := &fakeDrainer{draining: map[uint]bool{}}
-+	extension.Register(drainer)
-+	t.Cleanup(func() { drainer.setDraining(1, false); drainer.setDraining(2, false) })
++	drainer := registerDrainer(t)
 +	engine := newAffinityTestEngine(t, handler)
 +	return forwarder, drainer, func(body string) { serveAffinityRequest(t, engine, body) }
 +}
@@ -292,6 +310,78 @@ index 0000000..29e0f9a
 +	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-one", "sk-one", "sk-one"})
 +	if len(drainer.hits) != 2 || drainer.hits[0] != 1 {
 +		t.Fatalf("hits = %v, want two hits on credential 1", drainer.hits)
++	}
++}
++
++func TestWholeGroupDrainingRejectsNewChat(t *testing.T) {
++	forwarder := &scriptedForwarder{results: successfulAffinityResults(1)}
++	handler, _, _ := newHandlerForTest(t, forwarder, "sk-one", "sk-two")
++	handler.ConfigureDrainingHook(extension.FilterDraining)
++	drainer := registerDrainer(t)
++	drainer.setDraining(1, true)
++	drainer.setDraining(2, true)
++	engine := newAffinityTestEngine(t, handler)
++	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(drainingBody))
++	request.Header.Set("Authorization", "Bearer gl-client")
++	response := httptest.NewRecorder()
++	engine.ServeHTTP(response, request)
++	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "no_available_candidate") {
++		t.Fatalf("response = %d %s, want 503 no_available_candidate", response.Code, response.Body.String())
++	}
++	if len(forwarder.inputs) != 0 {
++		t.Fatalf("upstream attempts = %d, want none", len(forwarder.inputs))
++	}
++}
++
++func TestBoundResponseOnDrainingCredentialNotesHitHTTP(t *testing.T) {
++	forwarder := &scriptedForwarder{results: []UpstreamResult{storedResponse("first"), storedResponse("second")}}
++	handler, engine, _ := newContinuationFixture(t, forwarder)
++	handler.ConfigureDrainingHook(extension.FilterDraining)
++	drainer := registerDrainer(t)
++	serveContinuation(t, engine, "gl-client", `{"model":"gpt-4o","input":"initial","store":true}`, http.StatusOK)
++	drainer.setDraining(1, true)
++	serveContinuation(t, engine, "gl-client", `{"model":"gpt-4o","input":"continue","previous_response_id":"first"}`, http.StatusOK)
++	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-one", "sk-one"})
++	if hits := drainer.hitList(); len(hits) != 1 || hits[0] != 1 {
++		t.Fatalf("hits = %v, want one hit on credential 1", hits)
++	}
++}
++
++func TestBoundWebsocketTurnOnDrainingCredentialNotesHit(t *testing.T) {
++	h, engine, _ := websocketTestHandler(t, "http://127.0.0.1:1", channel.CLIProxyAPI)
++	h.ConfigureDrainingHook(extension.FilterDraining)
++	drainer := registerDrainer(t)
++	sink := &recordingRequestLogSink{}
++	h.requestLogSink = sink
++	open := func(_ context.Context, _ ForwardInput) (execution.WebsocketSession, execution.WebsocketResult) {
++		session := &websocketScriptSession{done: make(chan struct{})}
++		session.turn = func(ctx context.Context, _ []byte, emit func(context.Context, []byte) error) execution.WebsocketResult {
++			_ = emit(ctx, websocketCompleted("resp_prior", ""))
++			return execution.WebsocketResult{DispatchState: execution.DispatchMaybeSent}
++		}
++		return session, execution.WebsocketResult{DispatchState: execution.DispatchNotSent}
++	}
++	h.forwarder = websocketScriptForwarder{AttemptForwarder: h.forwarder, open: open}
++	server := httptest.NewServer(engine)
++	defer server.Close()
++	conn := dialGatewayWebsocket(t, server.URL)
++	if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "public", "input": "one", "store": false}); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := conn.ReadMessage(); err != nil {
++		t.Fatal(err)
++	}
++	waitWebsocketLogs(t, sink, 1)
++	drainer.setDraining(1, true)
++	if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "public", "input": "two", "previous_response_id": "resp_prior", "store": false}); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := conn.ReadMessage(); err != nil {
++		t.Fatal(err)
++	}
++	waitWebsocketLogs(t, sink, 2)
++	if hits := drainer.hitList(); len(hits) != 1 || hits[0] != 1 {
++		t.Fatalf("hits = %v, want one hit on credential 1", hits)
 +	}
 +}
 diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go

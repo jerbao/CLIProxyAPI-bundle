@@ -174,3 +174,62 @@ func TestUpdateAccountRejectsEnabledTogetherWithDraining(t *testing.T) {
 		t.Fatalf("draining on unknown id: status %d body %s", rec.Code, rec.Body)
 	}
 }
+
+func TestDrainSweepKeepsEntryTouchedInsideDisable(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	later := t0.Add(3 * time.Hour)
+	for _, c := range []struct {
+		name   string
+		mutate func(d *drainSet)
+		want   *drainEntry
+	}{
+		{"hit", func(d *drainSet) { d.hit(1, later) }, &drainEntry{GroupID: 10, LastHit: later}},
+		{"set", func(d *drainSet) { _ = d.set(1, 11, later) }, &drainEntry{GroupID: 11, LastHit: later}},
+		{"clear", func(d *drainSet) { _ = d.clear(1) }, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var d drainSet
+			d.load(filepath.Join(t.TempDir(), drainingFile))
+			_ = d.set(1, 10, t0)
+			d.sweep(t0.Add(2*time.Hour), time.Hour, func(_, _ uint) error { c.mutate(&d); return nil })
+			got, ok := d.entries[1]
+			if c.want == nil && ok || c.want != nil && (!ok || got != *c.want) {
+				t.Fatalf("entry = %+v present=%v, want %+v", got, ok, c.want)
+			}
+		})
+	}
+}
+
+func TestDrainSweepSkipsDisableForEntryChangedBeforeIt(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	later := t0.Add(3 * time.Hour)
+	for _, c := range []struct {
+		name   string
+		mutate func(d *drainSet, id uint)
+		kept   bool
+	}{
+		{"hit", func(d *drainSet, id uint) { d.hit(id, later) }, true},
+		{"set", func(d *drainSet, id uint) { _ = d.set(id, 11, later) }, true},
+		{"clear", func(d *drainSet, id uint) { _ = d.clear(id) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var d drainSet
+			d.load(filepath.Join(t.TempDir(), drainingFile))
+			_ = d.set(1, 10, t0)
+			_ = d.set(2, 10, t0)
+			var disabled []uint
+			// Map order is random: whichever entry goes first changes the other, which must then not be disabled.
+			d.sweep(t0.Add(2*time.Hour), time.Hour, func(_, id uint) error {
+				disabled = append(disabled, id)
+				c.mutate(&d, uint(3)-id)
+				return nil
+			})
+			if len(disabled) != 1 {
+				t.Fatalf("disable called for %v, want exactly one entry", disabled)
+			}
+			if d.has(uint(3)-disabled[0]) != c.kept {
+				t.Fatalf("changed entry present = %v, want %v", !c.kept, c.kept)
+			}
+		})
+	}
+}

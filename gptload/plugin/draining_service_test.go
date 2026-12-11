@@ -2,6 +2,7 @@ package nyra
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -32,9 +33,15 @@ type patchFixture struct {
 	id      string
 	account uint
 	group   uint
+	others  []account
 }
 
-func newPatchFixture(t *testing.T) *patchFixture {
+// newPatchFixture builds one group with two credentials; the target is the first, the other keeps serving.
+func newPatchFixture(t *testing.T) *patchFixture { return newPatchFixtureGroups(t, 2) }
+
+// newPatchFixtureGroups creates one group per entry of sizes with that many credentials each.
+// The target is the first account of the first group; every other account lands in others.
+func newPatchFixtureGroups(t *testing.T, sizes ...int) *patchFixture {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db := sqlitetest.OpenMigrated(t)
@@ -53,36 +60,62 @@ func newPatchFixture(t *testing.T) *patchFixture {
 	service := control.NewService(db, manager, registry, control.NewPriceRuntime(), &catalog.Runtime{}, nil, keys, nil,
 		subscription.NewCredentialManager(db, keys, registry, mutations, runtime), nil, nil, nil,
 		health.NewStatsStore(), mutations, nil, accessquota.NewRuntime(), channels)
-	stage, err := service.ImportCredentialStage(t.Context(), channel.Codex,
-		[]byte(`{"type":"codex","access_token":"a","refresh_token":"r","account_id":"acc","email":"e@example.com"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := control.GroupCreateRequest{
-		Name: new(string), ChannelID: channel.Codex, ConnectionType: "subscription",
-		StagedCredentialIDs: []string{stage.StageID},
-	}
-	*request.Name = "g"
-	request.Models.Set, request.Models.Values = true, []control.GroupModel{{ID: "gpt-5.2"}}
-	created, err := service.CreateGroup(t.Context(), request)
-	if err != nil {
-		t.Fatal(err)
+	var firstGroup uint
+	total := 0
+	for g, size := range sizes {
+		var stages []string
+		for range size {
+			total++
+			stage, err := service.ImportCredentialStage(t.Context(), channel.Codex,
+				[]byte(fmt.Sprintf(`{"type":"codex","access_token":"a%d","refresh_token":"r%d","account_id":"acc%d","email":"e%d@example.com"}`, total, total, total, total)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stages = append(stages, stage.StageID)
+		}
+		request := control.GroupCreateRequest{
+			Name: new(string), ChannelID: channel.Codex, ConnectionType: "subscription",
+			StagedCredentialIDs: stages, ConfirmSameTarget: true,
+		}
+		*request.Name = fmt.Sprintf("g%d", g)
+		request.Models.Set, request.Models.Values = true, []control.GroupModel{{ID: "gpt-5.2"}}
+		created, err := service.CreateGroup(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g == 0 {
+			firstGroup = created.GroupID
+		}
 	}
 	a := &api{deps: extension.Deps{Service: service, Manager: manager}, drain: &drainSet{}}
 	a.drain.load(filepath.Join(t.TempDir(), drainingFile))
 	accounts, err := a.list(t.Context())
-	if err != nil || len(accounts) != 1 {
+	if err != nil || len(accounts) != total {
 		t.Fatalf("accounts=%v err=%v", accounts, err)
+	}
+	f := &patchFixture{api: a, group: firstGroup}
+	for _, acc := range accounts {
+		if f.id == "" && acc.groupID == firstGroup {
+			f.id, f.account = acc.ID, acc.credentialID
+		} else {
+			f.others = append(f.others, acc)
+		}
 	}
 	engine := gin.New()
 	engine.PATCH("/accounts/:id", a.updateAccount)
-	return &patchFixture{api: a, engine: engine, id: accounts[0].ID, account: accounts[0].credentialID, group: created.GroupID}
+	f.engine = engine
+	return f
 }
 
 func (f *patchFixture) patch(t *testing.T, body string) (int, account) {
 	t.Helper()
+	return f.patchID(t, f.id, body)
+}
+
+func (f *patchFixture) patchID(t *testing.T, id, body string) (int, account) {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	f.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/accounts/"+f.id, strings.NewReader(body)))
+	f.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/accounts/"+id, strings.NewReader(body)))
 	var got account
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
 	return rec.Code, got
@@ -128,7 +161,50 @@ func TestSweepDrainingDisablesIdleCredentialThroughService(t *testing.T) {
 	}
 	f.api.sweepDraining(time.Now().Add(2 * time.Hour))
 	accounts, err := f.api.list(t.Context())
-	if err != nil || len(accounts) != 1 || accounts[0].Enabled || accounts[0].State != "disabled" || f.api.drain.has(f.account) {
+	if err != nil || !f.targetDisabled(accounts) || f.api.drain.has(f.account) {
 		t.Fatalf("after ttl: %+v err=%v draining=%v", accounts, err, f.api.drain.has(f.account))
+	}
+}
+
+func (f *patchFixture) targetDisabled(accounts []account) bool {
+	for _, acc := range accounts {
+		if acc.ID == f.id {
+			return !acc.Enabled && acc.State == "disabled"
+		}
+	}
+	return false
+}
+
+func TestPatchDrainingRefusedWithoutAnotherServingAccount(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		sizes  []int
+		before func(t *testing.T, f *patchFixture)
+		want   int
+	}{
+		{"only account", []int{1}, nil, http.StatusConflict},
+		{"other account disabled", []int{2}, func(t *testing.T, f *patchFixture) {
+			if code, _ := f.patchID(t, f.others[0].ID, `{"enabled":false}`); code != 200 {
+				t.Fatalf("disable other -> %d", code)
+			}
+		}, http.StatusConflict},
+		{"other account draining", []int{2}, func(t *testing.T, f *patchFixture) {
+			if code, _ := f.patchID(t, f.others[0].ID, `{"draining":true}`); code != 200 {
+				t.Fatalf("drain other -> %d", code)
+			}
+		}, http.StatusConflict},
+		{"other account in another group", []int{1, 1}, nil, http.StatusConflict},
+		{"other account serving", []int{2}, nil, http.StatusOK},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPatchFixtureGroups(t, c.sizes...)
+			if c.before != nil {
+				c.before(t, f)
+			}
+			code, _ := f.patch(t, `{"draining":true}`)
+			if code != c.want || f.api.drain.has(f.account) != (c.want == http.StatusOK) {
+				t.Fatalf("PATCH draining:true -> %d, drain.has=%v, want %d", code, f.api.drain.has(f.account), c.want)
+			}
+		})
 	}
 }
